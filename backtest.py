@@ -8,7 +8,6 @@ FEE_RATE = 0.001
 RISK_PER_TRADE = 0.01
 TRAIN_RATIO = 0.70
 
-# Сравниваем три варианта
 TESTS = [
     {
         "name": "A — FIXED STOP 3%",
@@ -19,11 +18,6 @@ TESTS = [
         "name": "B — ATR STOP 1.5x",
         "mode": "atr",
         "multiplier": 1.5
-    },
-    {
-        "name": "C — ATR STOP 2.0x",
-        "mode": "atr",
-        "multiplier": 2.0
     }
 ]
 
@@ -66,7 +60,7 @@ def run_backtest(df, test, start_index, end_index):
         close = float(row["close"])
         date = row["timestamp"]
 
-        # Сигнал рассчитывается только по предыдущим свечам
+        # Сигнал только по предыдущим закрытым свечам
         signal = generate_signal(df.iloc[:i])
 
         had_position = position is not None
@@ -124,7 +118,6 @@ def run_backtest(df, test, start_index, end_index):
             and not closed_this_candle
             and signal == "BUY"
         ):
-            # ATR берём с предыдущей закрытой свечи
             previous_atr = float(df.iloc[i - 1]["ATR"])
 
             if test["mode"] == "fixed":
@@ -132,7 +125,7 @@ def run_backtest(df, test, start_index, end_index):
             else:
                 stop_distance = previous_atr * test["multiplier"]
 
-            if stop_distance > 0 and stop_distance < open_price:
+            if 0 < stop_distance < open_price:
                 take_distance = stop_distance * 2
 
                 stop_price = open_price - stop_distance
@@ -157,7 +150,7 @@ def run_backtest(df, test, start_index, end_index):
                         "take_price": take_price
                     }
 
-        # Проверяем стоп и тейк в день открытия
+        # Проверка стопа и тейка в день входа
         if position is not None and not had_position:
             stop_price = position["stop_price"]
             take_price = position["take_price"]
@@ -189,7 +182,7 @@ def run_backtest(df, test, start_index, end_index):
                 trades.append(trade)
                 position = None
 
-        # Учёт текущей стоимости портфеля
+        # Рыночная стоимость портфеля
         equity = balance
 
         if position is not None:
@@ -249,11 +242,11 @@ def print_results(test, result):
     else:
         profit_factor = 0.0
 
-    print("\n" + "=" * 50)
+    print("\n" + "=" * 55)
     print(test["name"])
-    print("=" * 50)
+    print("=" * 55)
 
-    print(f"Баланс: {result['balance']:.2f} USDT")
+    print(f"Конечный баланс: {result['balance']:.2f} USDT")
     print(f"Результат: {result['balance'] - INITIAL_BALANCE:+.2f} USDT")
     print(f"Сделок: {len(trades)}")
     print(f"Прибыльных: {len(wins)}")
@@ -282,9 +275,8 @@ def print_results(test, result):
 
 def main():
     print("=" * 55)
-    print("CLAUDE CRYPTO BOT — BACKTEST 6.0")
-    print("BTC — FIXED STOP vs ATR STOP")
-    print("TRAINING PERIOD ONLY")
+    print("CLAUDE CRYPTO BOT — BACKTEST 7.0")
+    print("BTC — OUT-OF-SAMPLE TEST")
     print("=" * 55)
 
     market_data = get_all_market_data()
@@ -306,28 +298,28 @@ def main():
 
     split_index = int(len(df) * TRAIN_RATIO)
 
-    print(f"\nВсего закрытых свечей: {len(df)}")
-    print(f"Обучающих свечей: {split_index}")
-    print(
-        "Обучающий период: "
-        f"{df.iloc[0]['timestamp']} — "
-        f"{df.iloc[split_index - 1]['timestamp']}"
-    )
+    start_index = split_index
+    end_index = len(df)
 
-    print("\nКонтрольный период НЕ используется.")
+    print(f"\nВсего закрытых свечей: {len(df)}")
+    print(f"Начало теста: {df.iloc[start_index]['timestamp']}")
+    print(f"Конец теста: {df.iloc[end_index - 1]['timestamp']}")
+
+    print("\nПараметры взяты из предыдущего теста.")
+    print("На контрольном периоде настройки не подбираются.")
 
     for test in TESTS:
         result = run_backtest(
             df,
             test,
-            0,
-            split_index
+            start_index,
+            end_index
         )
 
         print_results(test, result)
 
     print("\n" + "=" * 55)
-    print("BACKTEST 6.0 ЗАВЕРШЁН")
+    print("BACKTEST 7.0 ЗАВЕРШЁН")
     print("=" * 55)
 
 
