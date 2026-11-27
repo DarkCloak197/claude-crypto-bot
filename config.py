@@ -2,6 +2,7 @@
 # Bot configuration
 
 EXCHANGE = "bybit"
+DATA_EXCHANGE = "okx"
 
 SYMBOLS = [
     "BTC/USDT",
