@@ -4,10 +4,10 @@ from indicators import add_indicators
 from strategy import generate_signal
 
 
-# ==========================================
-# CLAUDE CRYPTO BOT — BACKTEST 10.0
-# BTC/USDT — ATR ROBUSTNESS TEST
-# ==========================================
+# ==================================================
+# CLAUDE CRYPTO BOT — BACKTEST 11.0
+# BTC/USDT — ENTRY FILTER TEST
+# ==================================================
 
 INITIAL_BALANCE = 50.0
 
@@ -17,15 +17,52 @@ SLIPPAGE = 0.0005
 RISK_PER_TRADE = 0.015
 MIN_ORDER_VALUE = 5.0
 
-ATR_MULTIPLIERS = [1.0, 1.5, 2.0]
+ATR_MULTIPLIER = 1.5
 REWARD_RISK = 2.0
 
 NUMBER_OF_PERIODS = 3
 
+# Проверяем три варианта входа.
+# BASE — исходная стратегия без дополнительного фильтра.
+# RSI_55_70 — RSI должен быть от 55 до 70.
+# RSI_55_65 — RSI должен быть от 55 до 65.
 
-# ==========================================
+ENTRY_FILTERS = [
+    {
+        "name": "BASE",
+        "min_rsi": None,
+        "max_rsi": None
+    },
+    {
+        "name": "RSI_55_70",
+        "min_rsi": 55.0,
+        "max_rsi": 70.0
+    },
+    {
+        "name": "RSI_55_65",
+        "min_rsi": 55.0,
+        "max_rsi": 65.0
+    }
+]
+
+
+# ==================================================
+# COLUMN DETECTION
+# ==================================================
+
+def find_column(df, possible_names):
+    for name in possible_names:
+        if name in df.columns:
+            return name
+
+    raise ValueError(
+        f"Не найден столбец. Проверены варианты: {possible_names}"
+    )
+
+
+# ==================================================
 # EXECUTION
-# ==========================================
+# ==================================================
 
 def execute_exit_price(price):
     return price * (1 - SLIPPAGE)
@@ -52,11 +89,40 @@ def close_position(balance, position, raw_price, date, reason):
     return balance, trade
 
 
-# ==========================================
-# BACKTEST ENGINE
-# ==========================================
+# ==================================================
+# ENTRY FILTER
+# ==================================================
 
-def run_backtest(df, start_index, end_index, atr_multiplier):
+def passes_entry_filter(row, entry_filter, rsi_column):
+    min_rsi = entry_filter["min_rsi"]
+    max_rsi = entry_filter["max_rsi"]
+
+    if min_rsi is None and max_rsi is None:
+        return True
+
+    rsi = float(row[rsi_column])
+
+    if min_rsi is not None and rsi < min_rsi:
+        return False
+
+    if max_rsi is not None and rsi > max_rsi:
+        return False
+
+    return True
+
+
+# ==================================================
+# BACKTEST ENGINE
+# ==================================================
+
+def run_backtest(
+    df,
+    start_index,
+    end_index,
+    entry_filter,
+    atr_column,
+    rsi_column
+):
     balance = INITIAL_BALANCE
     position = None
 
@@ -65,6 +131,7 @@ def run_backtest(df, start_index, end_index, atr_multiplier):
 
     skipped_min_order = 0
     skipped_balance = 0
+    filtered_signals = 0
 
     for i in range(start_index, end_index):
         row = df.iloc[i]
@@ -75,15 +142,16 @@ def run_backtest(df, start_index, end_index, atr_multiplier):
         close = float(row["close"])
         date = row["timestamp"]
 
-        # Сигнал использует только предыдущие свечи
-        signal = generate_signal(df.iloc[:i])
+        # Сигнал строится только по закрытым свечам до текущей.
+        history = df.iloc[:i]
+        signal = generate_signal(history)
 
         had_position = position is not None
         closed_this_candle = False
 
-        # ----------------------------------
-        # УПРАВЛЕНИЕ ПОЗИЦИЕЙ
-        # ----------------------------------
+        # ======================================
+        # POSITION MANAGEMENT
+        # ======================================
 
         if position is not None:
             stop_price = position["stop_price"]
@@ -129,9 +197,9 @@ def run_backtest(df, start_index, end_index, atr_multiplier):
                 position = None
                 closed_this_candle = True
 
-        # ----------------------------------
-        # ОТКРЫТИЕ ПОЗИЦИИ
-        # ----------------------------------
+        # ======================================
+        # ENTRY
+        # ======================================
 
         if (
             position is None
@@ -139,57 +207,69 @@ def run_backtest(df, start_index, end_index, atr_multiplier):
             and not closed_this_candle
             and signal == "BUY"
         ):
-            previous_atr = float(df.iloc[i - 1]["ATR"])
+            previous_row = df.iloc[i - 1]
 
-            entry_price = open_price * (1 + SLIPPAGE)
-            stop_distance = previous_atr * atr_multiplier
+            previous_atr = float(previous_row[atr_column])
 
-            if 0 < stop_distance < entry_price:
-                stop_price = entry_price - stop_distance
+            if not passes_entry_filter(
+                previous_row,
+                entry_filter,
+                rsi_column
+            ):
+                filtered_signals += 1
 
-                take_price = (
-                    entry_price + stop_distance * REWARD_RISK
-                )
+            else:
+                entry_price = open_price * (1 + SLIPPAGE)
+                stop_distance = previous_atr * ATR_MULTIPLIER
 
-                estimated_stop_exit = (
-                    stop_price * (1 - SLIPPAGE)
-                )
+                if 0 < stop_distance < entry_price:
+                    stop_price = entry_price - stop_distance
 
-                risk_per_unit = (
-                    entry_price * (1 + FEE_RATE)
-                    - estimated_stop_exit * (1 - FEE_RATE)
-                )
+                    take_price = (
+                        entry_price
+                        + stop_distance * REWARD_RISK
+                    )
 
-                if risk_per_unit > 0:
-                    risk_amount = balance * RISK_PER_TRADE
-                    quantity = risk_amount / risk_per_unit
+                    estimated_stop_exit = (
+                        stop_price * (1 - SLIPPAGE)
+                    )
 
-                    investment = quantity * entry_price
-                    entry_fee = investment * FEE_RATE
-                    total_cost = investment + entry_fee
+                    risk_per_unit = (
+                        entry_price * (1 + FEE_RATE)
+                        - estimated_stop_exit * (1 - FEE_RATE)
+                    )
 
-                    if investment < MIN_ORDER_VALUE:
-                        skipped_min_order += 1
+                    if risk_per_unit > 0:
+                        risk_amount = balance * RISK_PER_TRADE
 
-                    elif total_cost > balance:
-                        skipped_balance += 1
+                        quantity = risk_amount / risk_per_unit
 
-                    else:
-                        balance -= total_cost
+                        investment = quantity * entry_price
+                        entry_fee = investment * FEE_RATE
+                        total_cost = investment + entry_fee
 
-                        position = {
-                            "entry": entry_price,
-                            "entry_date": date,
-                            "quantity": quantity,
-                            "investment": investment,
-                            "cost": total_cost,
-                            "stop_price": stop_price,
-                            "take_price": take_price
-                        }
+                        if investment < MIN_ORDER_VALUE:
+                            skipped_min_order += 1
 
-        # ----------------------------------
-        # ПРОВЕРКА СТОПА В ДЕНЬ ВХОДА
-        # ----------------------------------
+                        elif total_cost > balance:
+                            skipped_balance += 1
+
+                        else:
+                            balance -= total_cost
+
+                            position = {
+                                "entry": entry_price,
+                                "entry_date": date,
+                                "quantity": quantity,
+                                "investment": investment,
+                                "cost": total_cost,
+                                "stop_price": stop_price,
+                                "take_price": take_price
+                            }
+
+        # ======================================
+        # ENTRY CANDLE STOP / TAKE CHECK
+        # ======================================
 
         if position is not None and not had_position:
             stop_price = position["stop_price"]
@@ -222,9 +302,9 @@ def run_backtest(df, start_index, end_index, atr_multiplier):
                 trades.append(trade)
                 position = None
 
-        # ----------------------------------
-        # ОЦЕНКА КАПИТАЛА
-        # ----------------------------------
+        # ======================================
+        # EQUITY
+        # ======================================
 
         equity = balance
 
@@ -237,9 +317,9 @@ def run_backtest(df, start_index, end_index, atr_multiplier):
 
         equity_history.append(equity)
 
-    # ----------------------------------
-    # ЗАКРЫТИЕ ПОЗИЦИИ В КОНЦЕ ПЕРИОДА
-    # ----------------------------------
+    # ======================================
+    # CLOSE AT END OF PERIOD
+    # ======================================
 
     if position is not None:
         final_row = df.iloc[end_index - 1]
@@ -260,13 +340,14 @@ def run_backtest(df, start_index, end_index, atr_multiplier):
         "trades": trades,
         "equity_history": equity_history,
         "skipped_min_order": skipped_min_order,
-        "skipped_balance": skipped_balance
+        "skipped_balance": skipped_balance,
+        "filtered_signals": filtered_signals
     }
 
 
-# ==========================================
+# ==================================================
 # DRAWDOWN
-# ==========================================
+# ==================================================
 
 def calculate_drawdown(history):
     peak = history[0]
@@ -282,9 +363,9 @@ def calculate_drawdown(history):
     return max_drawdown
 
 
-# ==========================================
+# ==================================================
 # METRICS
-# ==========================================
+# ==================================================
 
 def calculate_metrics(result):
     trades = result["trades"]
@@ -325,13 +406,14 @@ def calculate_metrics(result):
             result["equity_history"]
         ),
         "skipped_min_order": result["skipped_min_order"],
-        "skipped_balance": result["skipped_balance"]
+        "skipped_balance": result["skipped_balance"],
+        "filtered_signals": result["filtered_signals"]
     }
 
 
-# ==========================================
+# ==================================================
 # PERIOD CREATION
-# ==========================================
+# ==================================================
 
 def create_periods(df):
     total = len(df)
@@ -351,16 +433,16 @@ def create_periods(df):
     return periods
 
 
-# ==========================================
-# PRINT RESULTS
-# ==========================================
+# ==================================================
+# PRINT RESULT
+# ==================================================
 
-def print_result(period, atr_multiplier, result):
+def print_result(period, entry_filter, result):
     metrics = calculate_metrics(result)
 
     print(
         f"\nПериод {period['number']} | "
-        f"ATR x{atr_multiplier}"
+        f"Фильтр: {entry_filter['name']}"
     )
 
     print(
@@ -368,7 +450,7 @@ def print_result(period, atr_multiplier, result):
         f"{period['end_date']}"
     )
 
-    print(f"Конечный баланс: {metrics['balance']:.2f} USDT")
+    print(f"Баланс: {metrics['balance']:.2f} USDT")
     print(f"Прибыль: {metrics['profit']:+.2f} USDT")
     print(f"Доходность: {metrics['return_pct']:+.2f}%")
     print(f"Сделок: {metrics['trades']}")
@@ -385,32 +467,36 @@ def print_result(period, atr_multiplier, result):
 
     print(f"Просадка: {metrics['drawdown']:.2f}%")
 
+    print(f"Отсеяно RSI-сигналов: {metrics['filtered_signals']}")
+
     print(
-        f"Пропущено: "
-        f"минимальный ордер = {metrics['skipped_min_order']}, "
-        f"недостаток баланса = {metrics['skipped_balance']}"
+        f"Пропущено: минимальный ордер = "
+        f"{metrics['skipped_min_order']}, "
+        f"недостаток баланса = "
+        f"{metrics['skipped_balance']}"
     )
 
     return metrics
 
 
-# ==========================================
-# SUMMARY TABLE
-# ==========================================
+# ==================================================
+# SUMMARY
+# ==================================================
 
 def print_summary(all_results):
-    print("\n" + "=" * 90)
-    print("СВОДНАЯ ТАБЛИЦА BACKTEST 10.0")
-    print("=" * 90)
+    print("\n" + "=" * 115)
+    print("СВОДНАЯ ТАБЛИЦА BACKTEST 11.0")
+    print("=" * 115)
 
     print(
-        f"{'Период':<10}"
-        f"{'ATR':<8}"
-        f"{'Баланс':<12}"
-        f"{'Доходность':<13}"
+        f"{'Период':<9}"
+        f"{'Фильтр':<13}"
+        f"{'Баланс':<11}"
+        f"{'Доход %':<11}"
         f"{'Сделки':<9}"
         f"{'PF':<9}"
-        f"{'Просадка':<10}"
+        f"{'Просадка':<11}"
+        f"{'Отсеяно':<9}"
     )
 
     for item in all_results:
@@ -424,34 +510,36 @@ def print_summary(all_results):
             pf_text = f"{pf:.2f}"
 
         print(
-            f"{item['period']:<10}"
-            f"{item['atr']:<8.1f}"
-            f"{metrics['balance']:<12.2f}"
-            f"{metrics['return_pct']:<13.2f}"
+            f"{item['period']:<9}"
+            f"{item['filter']:<13}"
+            f"{metrics['balance']:<11.2f}"
+            f"{metrics['return_pct']:<11.2f}"
             f"{metrics['trades']:<9}"
             f"{pf_text:<9}"
-            f"{metrics['drawdown']:<10.2f}"
+            f"{metrics['drawdown']:<11.2f}"
+            f"{metrics['filtered_signals']:<9}"
         )
 
-    print("=" * 90)
+    print("=" * 115)
 
 
-# ==========================================
+# ==================================================
 # MAIN
-# ==========================================
+# ==================================================
 
 def main():
-    print("=" * 65)
-    print("CLAUDE CRYPTO BOT — BACKTEST 10.0")
-    print("BTC/USDT — ATR ROBUSTNESS TEST")
-    print("=" * 65)
+    print("=" * 70)
+    print("CLAUDE CRYPTO BOT — BACKTEST 11.0")
+    print("BTC/USDT — ENTRY FILTER TEST")
+    print("=" * 70)
 
     print(f"Баланс: {INITIAL_BALANCE:.2f} USDT")
     print(f"Риск: {RISK_PER_TRADE * 100:.2f}%")
     print(f"Минимальный ордер: {MIN_ORDER_VALUE:.2f} USDT")
+    print(f"ATR множитель: {ATR_MULTIPLIER}")
+    print(f"Reward/Risk: {REWARD_RISK}")
     print(f"Комиссия: {FEE_RATE * 100:.2f}% на сторону")
     print(f"Проскальзывание: {SLIPPAGE * 100:.2f}% на сторону")
-    print(f"ATR варианты: {ATR_MULTIPLIERS}")
 
     market_data = get_all_market_data()
 
@@ -461,7 +549,7 @@ def main():
 
     df = market_data["BTC/USDT"]
 
-    # Исключаем незакрытую свечу
+    # Исключаем последнюю незакрытую свечу.
     df = df.iloc[:-1].copy().reset_index(drop=True)
 
     if len(df) < 300:
@@ -470,11 +558,23 @@ def main():
 
     df = add_indicators(df)
 
+    atr_column = find_column(
+        df,
+        ["ATR", "ATR14"]
+    )
+
+    rsi_column = find_column(
+        df,
+        ["RSI", "RSI14"]
+    )
+
     periods = create_periods(df)
 
     all_results = []
 
     print(f"\nВсего закрытых свечей: {len(df)}")
+    print(f"Столбец ATR: {atr_column}")
+    print(f"Столбец RSI: {rsi_column}")
 
     for period in periods:
         start = period["start"]
@@ -488,40 +588,42 @@ def main():
             df.iloc[end - 1]["timestamp"]
         )
 
-        print("\n" + "#" * 65)
+        print("\n" + "#" * 70)
         print(f"ИСТОРИЧЕСКИЙ ПЕРИОД {period['number']}")
-        print("#" * 65)
+        print("#" * 70)
 
         print(f"Начало: {period['start_date']}")
         print(f"Конец: {period['end_date']}")
 
-        for atr_multiplier in ATR_MULTIPLIERS:
+        for entry_filter in ENTRY_FILTERS:
             result = run_backtest(
                 df,
                 start,
                 end,
-                atr_multiplier
+                entry_filter,
+                atr_column,
+                rsi_column
             )
 
             metrics = print_result(
                 period,
-                atr_multiplier,
+                entry_filter,
                 result
             )
 
             all_results.append({
                 "period": period["number"],
-                "atr": atr_multiplier,
+                "filter": entry_filter["name"],
                 "metrics": metrics
             })
 
     print_summary(all_results)
 
-    print("\n" + "=" * 65)
-    print("BACKTEST 10.0 ЗАВЕРШЁН")
+    print("\n" + "=" * 70)
+    print("BACKTEST 11.0 ЗАВЕРШЁН")
     print("BTC/USDT — ТОЛЬКО СИМУЛЯЦИЯ")
     print("РЕАЛЬНЫЕ ОРДЕРА НЕ ОТПРАВЛЯЮТСЯ")
-    print("=" * 65)
+    print("=" * 70)
 
 
 if __name__ == "__main__":
