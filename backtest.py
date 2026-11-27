@@ -7,6 +7,7 @@ INITIAL_BALANCE = 1000.0
 FEE_RATE = 0.001
 STOP_LOSS = 0.03
 TAKE_PROFIT = 0.06
+RISK_PER_TRADE = 0.01
 
 
 def backtest_symbol(symbol, original_df):
@@ -14,37 +15,53 @@ def backtest_symbol(symbol, original_df):
         print(f"{symbol}: недостаточно данных")
         return
 
-    df = calculate_indicators(original_df.copy())
+    # Исключаем незакрытую свечу
+    df = original_df.iloc[:-1].copy().reset_index(drop=True)
+
+    df = calculate_indicators(df)
 
     balance = INITIAL_BALANCE
     position = None
     trades = []
-    equity_history = [balance]
-
-    # Используем только закрытые свечи
-    df = df.iloc[:-1].reset_index(drop=True)
+    equity_history = [INITIAL_BALANCE]
 
     for i in range(60, len(df)):
         row = df.iloc[i]
+
         price = float(row["close"])
+        low = float(row["low"])
+        high = float(row["high"])
+
+        signal = generate_signal(df.iloc[:i + 1])
 
         if position is not None:
             entry = position["entry"]
             quantity = position["quantity"]
 
+            stop_price = entry * (1 - STOP_LOSS)
+            take_price = entry * (1 + TAKE_PROFIT)
+
+            exit_price = None
             reason = None
 
-            if price <= entry * (1 - STOP_LOSS):
+            # Если за одну свечу достигнуты обе границы,
+            # считаем, что сначала сработал стоп-лосс.
+            if low <= stop_price:
+                exit_price = stop_price
                 reason = "STOP-LOSS"
-            elif price >= entry * (1 + TAKE_PROFIT):
+
+            elif high >= take_price:
+                exit_price = take_price
                 reason = "TAKE-PROFIT"
 
-            signal = generate_signal(df.iloc[:i + 1])
+            elif signal == "SELL":
+                exit_price = price
+                reason = "SIGNAL"
 
-            if reason or signal == "SELL":
-                exit_value = quantity * price
-                exit_fee = exit_value * FEE_RATE
-                proceeds = exit_value - exit_fee
+            if exit_price is not None:
+                gross = quantity * exit_price
+                exit_fee = gross * FEE_RATE
+                proceeds = gross - exit_fee
 
                 profit = proceeds - position["cost"]
                 balance += proceeds
@@ -52,26 +69,25 @@ def backtest_symbol(symbol, original_df):
                 trades.append(profit)
                 position = None
 
-        else:
-            signal = generate_signal(df.iloc[:i + 1])
+        elif signal == "BUY":
+            risk_amount = balance * RISK_PER_TRADE
+            stop_distance = price * STOP_LOSS
 
-            if signal == "BUY":
-                risk_amount = balance * 0.01
-                quantity = risk_amount / (price * STOP_LOSS)
+            quantity = risk_amount / stop_distance
+            investment = quantity * price
+            entry_fee = investment * FEE_RATE
+            total_cost = investment + entry_fee
 
-                cost = quantity * price
-                fee = cost * FEE_RATE
-                total_cost = cost + fee
+            if total_cost <= balance:
+                balance -= total_cost
 
-                if total_cost <= balance:
-                    balance -= total_cost
+                position = {
+                    "entry": price,
+                    "quantity": quantity,
+                    "cost": total_cost
+                }
 
-                    position = {
-                        "entry": price,
-                        "quantity": quantity,
-                        "cost": total_cost
-                    }
-
+        # Считаем полную стоимость портфеля
         equity = balance
 
         if position is not None:
@@ -82,18 +98,20 @@ def backtest_symbol(symbol, original_df):
     # Закрываем оставшуюся позицию по последней цене
     if position is not None:
         last_price = float(df.iloc[-1]["close"])
-        exit_value = position["quantity"] * last_price
-        exit_fee = exit_value * FEE_RATE
-        proceeds = exit_value - exit_fee
+
+        gross = position["quantity"] * last_price
+        exit_fee = gross * FEE_RATE
+        proceeds = gross - exit_fee
 
         profit = proceeds - position["cost"]
         balance += proceeds
+
         trades.append(profit)
 
     wins = sum(1 for trade in trades if trade > 0)
     losses = sum(1 for trade in trades if trade <= 0)
 
-    peak = equity_history[0]
+    peak = INITIAL_BALANCE
     max_drawdown = 0.0
 
     for equity in equity_history:
