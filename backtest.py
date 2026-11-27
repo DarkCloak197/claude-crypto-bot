@@ -2,11 +2,12 @@
 from data import get_all_market_data
 from indicators import add_indicators
 from strategy import generate_signal
+import pandas as pd
 
 
 # ==================================================
-# CLAUDE CRYPTO BOT — BACKTEST 11.0
-# BTC/USDT — ENTRY FILTER TEST
+# CLAUDE CRYPTO BOT — BACKTEST 12.0
+# BTC/USDT — ADX FILTER TEST
 # ==================================================
 
 INITIAL_BALANCE = 50.0
@@ -21,43 +22,129 @@ ATR_MULTIPLIER = 1.5
 REWARD_RISK = 2.0
 
 NUMBER_OF_PERIODS = 3
-
-# Проверяем три варианта входа.
-# BASE — исходная стратегия без дополнительного фильтра.
-# RSI_55_70 — RSI должен быть от 55 до 70.
-# RSI_55_65 — RSI должен быть от 55 до 65.
+ADX_PERIOD = 14
 
 ENTRY_FILTERS = [
     {
         "name": "BASE",
-        "min_rsi": None,
-        "max_rsi": None
+        "min_adx": None
     },
     {
-        "name": "RSI_55_70",
-        "min_rsi": 55.0,
-        "max_rsi": 70.0
+        "name": "ADX_20",
+        "min_adx": 20.0
     },
     {
-        "name": "RSI_55_65",
-        "min_rsi": 55.0,
-        "max_rsi": 65.0
+        "name": "ADX_25",
+        "min_adx": 25.0
     }
 ]
 
 
 # ==================================================
-# COLUMN DETECTION
+# ADX CALCULATION
 # ==================================================
 
-def find_column(df, possible_names):
-    for name in possible_names:
-        if name in df.columns:
-            return name
+def add_adx(df, period=14):
+    high = df["high"].astype(float)
+    low = df["low"].astype(float)
+    close = df["close"].astype(float)
 
-    raise ValueError(
-        f"Не найден столбец. Проверены варианты: {possible_names}"
+    previous_high = high.shift(1)
+    previous_low = low.shift(1)
+    previous_close = close.shift(1)
+
+    up_move = high - previous_high
+    down_move = previous_low - low
+
+    plus_dm = pd.Series(
+        0.0, index=df.index
     )
+
+    minus_dm = pd.Series(
+        0.0, index=df.index
+    )
+
+    plus_dm[
+        (up_move > down_move) & (up_move > 0)
+    ] = up_move[
+        (up_move > down_move) & (up_move > 0)
+    ]
+
+    minus_dm[
+        (down_move > up_move) & (down_move > 0)
+    ] = down_move[
+        (down_move > up_move) & (down_move > 0)
+    ]
+
+    tr1 = high - low
+    tr2 = (high - previous_close).abs()
+    tr3 = (low - previous_close).abs()
+
+    true_range = pd.concat(
+        [tr1, tr2, tr3],
+        axis=1
+    ).max(axis=1)
+
+    # Сглаживание Уайлдера
+    alpha = 1.0 / period
+
+    atr = true_range.ewm(
+        alpha=alpha,
+        adjust=False,
+        min_periods=period
+    ).mean()
+
+    smoothed_plus = plus_dm.ewm(
+        alpha=alpha,
+        adjust=False,
+        min_periods=period
+    ).mean()
+
+    smoothed_minus = minus_dm.ewm(
+        alpha=alpha,
+        adjust=False,
+        min_periods=period
+    ).mean()
+
+    plus_di = 100 * smoothed_plus / atr
+    minus_di = 100 * smoothed_minus / atr
+
+    denominator = plus_di + minus_di
+
+    dx = (
+        100
+        * (plus_di - minus_di).abs()
+        / denominator.replace(0, float("nan"))
+    )
+
+    adx = dx.ewm(
+        alpha=alpha,
+        adjust=False,
+        min_periods=period
+    ).mean()
+
+    df = df.copy()
+    df["ADX"] = adx
+
+    return df
+
+
+# ==================================================
+# ADX FILTER
+# ==================================================
+
+def passes_adx_filter(row, entry_filter):
+    minimum = entry_filter["min_adx"]
+
+    if minimum is None:
+        return True
+
+    adx = row["ADX"]
+
+    if pd.isna(adx):
+        return False
+
+    return float(adx) >= minimum
 
 
 # ==================================================
@@ -90,28 +177,6 @@ def close_position(balance, position, raw_price, date, reason):
 
 
 # ==================================================
-# ENTRY FILTER
-# ==================================================
-
-def passes_entry_filter(row, entry_filter, rsi_column):
-    min_rsi = entry_filter["min_rsi"]
-    max_rsi = entry_filter["max_rsi"]
-
-    if min_rsi is None and max_rsi is None:
-        return True
-
-    rsi = float(row[rsi_column])
-
-    if min_rsi is not None and rsi < min_rsi:
-        return False
-
-    if max_rsi is not None and rsi > max_rsi:
-        return False
-
-    return True
-
-
-# ==================================================
 # BACKTEST ENGINE
 # ==================================================
 
@@ -119,9 +184,7 @@ def run_backtest(
     df,
     start_index,
     end_index,
-    entry_filter,
-    atr_column,
-    rsi_column
+    entry_filter
 ):
     balance = INITIAL_BALANCE
     position = None
@@ -142,7 +205,7 @@ def run_backtest(
         close = float(row["close"])
         date = row["timestamp"]
 
-        # Сигнал строится только по закрытым свечам до текущей.
+        # Только свечи до текущей
         history = df.iloc[:i]
         signal = generate_signal(history)
 
@@ -209,16 +272,15 @@ def run_backtest(
         ):
             previous_row = df.iloc[i - 1]
 
-            previous_atr = float(previous_row[atr_column])
-
-            if not passes_entry_filter(
+            if not passes_adx_filter(
                 previous_row,
-                entry_filter,
-                rsi_column
+                entry_filter
             ):
                 filtered_signals += 1
 
             else:
+                previous_atr = float(previous_row["ATR"])
+
                 entry_price = open_price * (1 + SLIPPAGE)
                 stop_distance = previous_atr * ATR_MULTIPLIER
 
@@ -466,8 +528,7 @@ def print_result(period, entry_filter, result):
         )
 
     print(f"Просадка: {metrics['drawdown']:.2f}%")
-
-    print(f"Отсеяно RSI-сигналов: {metrics['filtered_signals']}")
+    print(f"Отсеяно ADX-сигналов: {metrics['filtered_signals']}")
 
     print(
         f"Пропущено: минимальный ордер = "
@@ -485,7 +546,7 @@ def print_result(period, entry_filter, result):
 
 def print_summary(all_results):
     print("\n" + "=" * 115)
-    print("СВОДНАЯ ТАБЛИЦА BACKTEST 11.0")
+    print("СВОДНАЯ ТАБЛИЦА BACKTEST 12.0")
     print("=" * 115)
 
     print(
@@ -529,8 +590,8 @@ def print_summary(all_results):
 
 def main():
     print("=" * 70)
-    print("CLAUDE CRYPTO BOT — BACKTEST 11.0")
-    print("BTC/USDT — ENTRY FILTER TEST")
+    print("CLAUDE CRYPTO BOT — BACKTEST 12.0")
+    print("BTC/USDT — ADX FILTER TEST")
     print("=" * 70)
 
     print(f"Баланс: {INITIAL_BALANCE:.2f} USDT")
@@ -538,6 +599,8 @@ def main():
     print(f"Минимальный ордер: {MIN_ORDER_VALUE:.2f} USDT")
     print(f"ATR множитель: {ATR_MULTIPLIER}")
     print(f"Reward/Risk: {REWARD_RISK}")
+    print(f"ADX период: {ADX_PERIOD}")
+    print(f"ADX фильтры: {[20, 25]}")
     print(f"Комиссия: {FEE_RATE * 100:.2f}% на сторону")
     print(f"Проскальзывание: {SLIPPAGE * 100:.2f}% на сторону")
 
@@ -557,24 +620,21 @@ def main():
         return
 
     df = add_indicators(df)
+    df = add_adx(df, ADX_PERIOD)
 
-    atr_column = find_column(
-        df,
-        ["ATR", "ATR14"]
-    )
-
-    rsi_column = find_column(
-        df,
-        ["RSI", "RSI14"]
-    )
+    if "ATR" not in df.columns:
+        raise ValueError("В indicators.py не найден столбец ATR")
 
     periods = create_periods(df)
 
     all_results = []
 
     print(f"\nВсего закрытых свечей: {len(df)}")
-    print(f"Столбец ATR: {atr_column}")
-    print(f"Столбец RSI: {rsi_column}")
+
+    print(
+        f"ADX рассчитан. "
+        f"Последнее значение: {df.iloc[-1]['ADX']:.2f}"
+    )
 
     for period in periods:
         start = period["start"]
@@ -600,9 +660,7 @@ def main():
                 df,
                 start,
                 end,
-                entry_filter,
-                atr_column,
-                rsi_column
+                entry_filter
             )
 
             metrics = print_result(
@@ -620,7 +678,7 @@ def main():
     print_summary(all_results)
 
     print("\n" + "=" * 70)
-    print("BACKTEST 11.0 ЗАВЕРШЁН")
+    print("BACKTEST 12.0 ЗАВЕРШЁН")
     print("BTC/USDT — ТОЛЬКО СИМУЛЯЦИЯ")
     print("РЕАЛЬНЫЕ ОРДЕРА НЕ ОТПРАВЛЯЮТСЯ")
     print("=" * 70)
