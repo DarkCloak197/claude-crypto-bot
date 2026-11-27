@@ -1,6 +1,6 @@
 
 from data import get_all_market_data
-from indicators import calculate_indicators
+from indicators import add_indicators
 from strategy import generate_signal
 
 INITIAL_BALANCE = 1000.0
@@ -322,10 +322,44 @@ def main():
         print("Недостаточно исторических данных")
         return
 
-    df = calculate_indicators(df)
+    df = add_indicators(df)
 
     split_index = int(len(df) * TRAIN_RATIO)
+        # ДИАГНОСТИКА ATR — ТОЛЬКО ОБУЧАЮЩИЙ ПЕРИОД
+    train_df = df.iloc[:split_index].copy()
 
+    atr_values = train_df["ATR_percent"].dropna()
+
+    daily_range = (
+        (train_df["high"] - train_df["low"])
+        / train_df["close"].shift(1)
+    ) * 100
+
+    daily_range = daily_range.dropna()
+
+    print("\n" + "=" * 50)
+    print("ДИАГНОСТИКА ВОЛАТИЛЬНОСТИ BTC")
+    print("ТОЛЬКО ОБУЧАЮЩИЙ ПЕРИОД")
+    print("=" * 50)
+
+    print(f"Свечей для анализа ATR: {len(atr_values)}")
+    print(f"Медианный ATR: {atr_values.median():.2f}%")
+    print(f"Средний ATR: {atr_values.mean():.2f}%")
+    print(f"ATR 75-й процентиль: {atr_values.quantile(0.75):.2f}%")
+    print(f"ATR 90-й процентиль: {atr_values.quantile(0.90):.2f}%")
+
+    days_above_3 = (daily_range > 3).sum()
+    total_days = len(daily_range)
+
+    print(
+        f"Дней с диапазоном больше 3%: "
+        f"{days_above_3} из {total_days}"
+    )
+
+    print(
+        f"Доля таких дней: "
+        f"{days_above_3 / total_days * 100:.2f}%"
+    )
     print(f"\nВсего свечей: {len(df)}")
     print(f"Контрольный период: {df.iloc[split_index]['timestamp']}")
     print(f"Последняя свеча: {df.iloc[-1]['timestamp']}")
