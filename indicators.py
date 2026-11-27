@@ -2,10 +2,10 @@
 import pandas as pd
 
 
-def calculate_indicators(df):
+def add_indicators(df):
     df = df.copy()
 
-    # EMA
+    # Скользящие средние
     df["EMA_20"] = df["close"].ewm(
         span=20,
         adjust=False
@@ -16,22 +16,20 @@ def calculate_indicators(df):
         adjust=False
     ).mean()
 
-    # RSI
+    # RSI 14
     delta = df["close"].diff()
 
     gain = delta.clip(lower=0)
     loss = -delta.clip(upper=0)
 
     avg_gain = gain.ewm(
-        alpha=1/14,
-        adjust=False,
-        min_periods=14
+        alpha=1 / 14,
+        adjust=False
     ).mean()
 
     avg_loss = loss.ewm(
-        alpha=1/14,
-        adjust=False,
-        min_periods=14
+        alpha=1 / 14,
+        adjust=False
     ).mean()
 
     rs = avg_gain / avg_loss
@@ -54,5 +52,27 @@ def calculate_indicators(df):
         span=9,
         adjust=False
     ).mean()
+
+    # ATR 14 — средний истинный диапазон
+    previous_close = df["close"].shift(1)
+
+    true_range = pd.concat(
+        [
+            df["high"] - df["low"],
+            (df["high"] - previous_close).abs(),
+            (df["low"] - previous_close).abs()
+        ],
+        axis=1
+    ).max(axis=1)
+
+    df["ATR"] = true_range.ewm(
+        alpha=1 / 14,
+        adjust=False
+    ).mean()
+
+    # ATR в процентах от цены
+    df["ATR_percent"] = (
+        df["ATR"] / df["close"]
+    ) * 100
 
     return df
