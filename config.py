@@ -5,8 +5,7 @@ EXCHANGE = "bybit"
 DATA_EXCHANGE = "okx"
 
 SYMBOLS = [
-    "BTC/USDT",
-    "ETH/USDT",
+    "BTC/USDT"
 ]
 
 TIMEFRAME = "1d"
