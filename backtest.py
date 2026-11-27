@@ -11,32 +11,35 @@ RISK_PER_TRADE = 0.01
 TRAIN_RATIO = 0.70
 
 
-def calculate_drawdown(history):
-    peak = history[0]
-    max_drawdown = 0.0
+def close_position(balance, position, price, date, reason):
+    quantity = position["quantity"]
 
-    for equity in history:
-        peak = max(peak, equity)
+    gross = quantity * price
+    exit_fee = gross * FEE_RATE
+    proceeds = gross - exit_fee
 
-        if peak > 0:
-            drawdown = (peak - equity) / peak * 100
-            max_drawdown = max(max_drawdown, drawdown)
-
-    return max_drawdown
-
-
-def close_position(balance, position, price):
-    gross = position["quantity"] * price
-    fee = gross * FEE_RATE
-    proceeds = gross - fee
     profit = proceeds - position["cost"]
+    balance += proceeds
 
-    return balance + proceeds, profit
+    trade = {
+        "entry_date": position["entry_date"],
+        "exit_date": str(date),
+        "entry_price": position["entry"],
+        "exit_price": price,
+        "quantity": quantity,
+        "entry_fee": position["entry_fee"],
+        "exit_fee": exit_fee,
+        "profit": profit,
+        "reason": reason
+    }
+
+    return balance, trade
 
 
 def run_period(df, start_index, end_index):
     balance = INITIAL_BALANCE
     position = None
+
     trades = []
     equity_history = [INITIAL_BALANCE]
 
@@ -55,52 +58,62 @@ def run_period(df, start_index, end_index):
         high = float(row["high"])
         low = float(row["low"])
         close = float(row["close"])
+        date = row["timestamp"]
 
-        # Сигнал только по свечам, закрытым до текущей
+        # Сигнал только по закрытым предыдущим свечам
         signal = generate_signal(df.iloc[:i])
 
         had_position = position is not None
         closed_this_candle = False
 
-        # Проверяем ранее открытую позицию
+        # Проверяем уже открытую позицию
         if position is not None:
             entry = position["entry"]
+
             stop_price = entry * (1 - STOP_LOSS)
             take_price = entry * (1 + TAKE_PROFIT)
 
             exit_price = None
+            reason = None
 
             if open_price <= stop_price:
                 exit_price = open_price
+                reason = "STOP-LOSS GAP"
 
             elif open_price >= take_price:
                 exit_price = open_price
+                reason = "TAKE-PROFIT GAP"
 
             elif signal == "SELL":
                 exit_price = open_price
+                reason = "SIGNAL SELL"
 
             elif low <= stop_price and high >= take_price:
                 exit_price = stop_price
+                reason = "STOP-LOSS BOTH HIT"
 
             elif low <= stop_price:
                 exit_price = stop_price
+                reason = "STOP-LOSS"
 
             elif high >= take_price:
                 exit_price = take_price
+                reason = "TAKE-PROFIT"
 
             if exit_price is not None:
-                balance, profit = close_position(
+                balance, trade = close_position(
                     balance,
                     position,
-                    exit_price
+                    exit_price,
+                    date,
+                    reason
                 )
 
-                trades.append(profit)
+                trades.append(trade)
                 position = None
                 closed_this_candle = True
 
-        # Новая позиция только если в начале свечи
-        # позиции не было и сегодня ничего не закрывалось
+        # Открываем новую позицию
         if (
             position is None
             and not had_position
@@ -113,6 +126,7 @@ def run_period(df, start_index, end_index):
             quantity = risk_amount / stop_distance
             investment = quantity * open_price
             entry_fee = investment * FEE_RATE
+
             total_cost = investment + entry_fee
 
             if total_cost <= balance:
@@ -120,38 +134,46 @@ def run_period(df, start_index, end_index):
 
                 position = {
                     "entry": open_price,
+                    "entry_date": str(date),
                     "quantity": quantity,
+                    "entry_fee": entry_fee,
                     "cost": total_cost
                 }
 
         # Проверяем стоп и тейк в день открытия
         if position is not None and not had_position:
             entry = position["entry"]
+
             stop_price = entry * (1 - STOP_LOSS)
             take_price = entry * (1 + TAKE_PROFIT)
 
             exit_price = None
+            reason = None
 
             if low <= stop_price and high >= take_price:
                 exit_price = stop_price
+                reason = "STOP-LOSS BOTH HIT"
 
             elif low <= stop_price:
                 exit_price = stop_price
+                reason = "STOP-LOSS"
 
             elif high >= take_price:
                 exit_price = take_price
+                reason = "TAKE-PROFIT"
 
             if exit_price is not None:
-                balance, profit = close_position(
+                balance, trade = close_position(
                     balance,
                     position,
-                    exit_price
+                    exit_price,
+                    date,
+                    reason
                 )
 
-                trades.append(profit)
+                trades.append(trade)
                 position = None
 
-        # Стоимость портфеля на закрытии дня
         equity = balance
 
         if position is not None:
@@ -159,28 +181,80 @@ def run_period(df, start_index, end_index):
 
         equity_history.append(equity)
 
-        # Buy & Hold без ежедневного вычитания комиссии продажи
-        buy_hold_history.append(buy_quantity * close)
+        buy_hold_history.append(
+            buy_quantity * close
+        )
 
-    # Закрываем позицию в последний день периода
+    # Закрываем открытую позицию в конце периода
+    final_date = df.iloc[end_index - 1]["timestamp"]
     final_price = float(df.iloc[end_index - 1]["close"])
 
     if position is not None:
-        balance, profit = close_position(
+        balance, trade = close_position(
             balance,
             position,
-            final_price
+            final_price,
+            final_date,
+            "END OF TEST"
         )
 
-        trades.append(profit)
-        equity_history.append(balance)
+        trades.append(trade)
 
     buy_hold_final = (
         buy_quantity * final_price * (1 - FEE_RATE)
     )
 
-    wins = [trade for trade in trades if trade > 0]
-    losses = [trade for trade in trades if trade < 0]
+    return {
+        "balance": balance,
+        "trades": trades,
+        "equity_history": equity_history,
+        "buy_hold_final": buy_hold_final,
+        "buy_hold_history": buy_hold_history
+    }
+
+
+def calculate_drawdown(history):
+    peak = history[0]
+    max_drawdown = 0.0
+
+    for equity in history:
+        peak = max(peak, equity)
+
+        if peak > 0:
+            drawdown = (peak - equity) / peak * 100
+            max_drawdown = max(max_drawdown, drawdown)
+
+    return max_drawdown
+
+
+def print_trade_log(trades):
+    print("\nЖУРНАЛ СДЕЛОК BTC")
+    print("=" * 90)
+
+    if not trades:
+        print("Сделок не было")
+        return
+
+    for number, trade in enumerate(trades, start=1):
+        print(f"\nСделка №{number}")
+        print(f"Вход: {trade['entry_date']}")
+        print(f"Выход: {trade['exit_date']}")
+        print(f"Цена покупки: {trade['entry_price']:.2f}")
+        print(f"Цена продажи: {trade['exit_price']:.2f}")
+        print(f"Количество BTC: {trade['quantity']:.8f}")
+        print(f"Комиссия покупки: {trade['entry_fee']:.4f}")
+        print(f"Комиссия продажи: {trade['exit_fee']:.4f}")
+        print(f"Причина закрытия: {trade['reason']}")
+        print(f"Результат: {trade['profit']:+.2f} USDT")
+
+    print("\n" + "=" * 90)
+
+
+def print_summary(title, result):
+    trades = result["trades"]
+
+    wins = [t["profit"] for t in trades if t["profit"] > 0]
+    losses = [t["profit"] for t in trades if t["profit"] < 0]
 
     gross_profit = sum(wins)
     gross_loss = abs(sum(losses))
@@ -192,79 +266,57 @@ def run_period(df, start_index, end_index):
     else:
         profit_factor = 0.0
 
-    losing_streak = 0
-    current_streak = 0
+    strategy_profit = result["balance"] - INITIAL_BALANCE
 
-    for trade in trades:
-        if trade < 0:
-            current_streak += 1
-            losing_streak = max(
-                losing_streak,
-                current_streak
-            )
-        else:
-            current_streak = 0
-
-    return {
-        "balance": balance,
-        "profit": balance - INITIAL_BALANCE,
-        "trades": len(trades),
-        "wins": len(wins),
-        "losses": len(losses),
-        "profit_factor": profit_factor,
-        "average_win": sum(wins) / len(wins) if wins else 0,
-        "average_loss": sum(losses) / len(losses) if losses else 0,
-        "losing_streak": losing_streak,
-        "drawdown": calculate_drawdown(equity_history),
-        "buy_hold_balance": buy_hold_final,
-        "buy_hold_profit": buy_hold_final - INITIAL_BALANCE,
-        "buy_hold_drawdown": calculate_drawdown(buy_hold_history)
-    }
-
-
-def print_results(title, result):
     print("\n" + "=" * 45)
     print(title)
     print("=" * 45)
 
-    print(f"Баланс стратегии: {result['balance']:.2f} USDT")
-    print(f"Результат: {result['profit']:+.2f} USDT")
-    print(f"Сделок: {result['trades']}")
-    print(f"Прибыльных: {result['wins']}")
-    print(f"Убыточных: {result['losses']}")
+    print(f"Конечный баланс: {result['balance']:.2f} USDT")
+    print(f"Результат: {strategy_profit:+.2f} USDT")
+    print(f"Сделок: {len(trades)}")
+    print(f"Прибыльных: {len(wins)}")
+    print(f"Убыточных: {len(losses)}")
 
-    if result["profit_factor"] == float("inf"):
+    if profit_factor == float("inf"):
         print("Profit Factor: бесконечность")
     else:
-        print(f"Profit Factor: {result['profit_factor']:.2f}")
+        print(f"Profit Factor: {profit_factor:.2f}")
 
-    print(f"Средняя прибыль: {result['average_win']:+.2f} USDT")
-    print(f"Средний убыток: {result['average_loss']:+.2f} USDT")
-    print(f"Макс. серия убытков: {result['losing_streak']}")
-    print(f"Просадка стратегии: {result['drawdown']:.2f}%")
+    print(
+        f"Просадка: "
+        f"{calculate_drawdown(result['equity_history']):.2f}%"
+    )
 
     print("\nBUY & HOLD")
-    print(f"Баланс: {result['buy_hold_balance']:.2f} USDT")
-    print(f"Результат: {result['buy_hold_profit']:+.2f} USDT")
-    print(f"Просадка: {result['buy_hold_drawdown']:.2f}%")
+    print(f"Баланс: {result['buy_hold_final']:.2f} USDT")
+    print(
+        f"Результат: "
+        f"{result['buy_hold_final'] - INITIAL_BALANCE:+.2f} USDT"
+    )
+
+    print(
+        f"Просадка: "
+        f"{calculate_drawdown(result['buy_hold_history']):.2f}%"
+    )
 
 
 def main():
-    print("=" * 45)
-    print("CLAUDE CRYPTO BOT — BACKTEST 4.0")
-    print("BTC ONLY — TRAIN / TEST")
-    print("=" * 45)
+    print("=" * 50)
+    print("CLAUDE CRYPTO BOT — BACKTEST 5.0")
+    print("BTC ONLY — TRADE DIAGNOSTICS")
+    print("=" * 50)
 
     market_data = get_all_market_data()
 
     if "BTC/USDT" not in market_data:
-        print("Не удалось получить данные BTC")
+        print("Нет данных BTC")
         return
 
-    original_df = market_data["BTC/USDT"]
+    df = market_data["BTC/USDT"]
 
-    # Исключаем незакрытую дневную свечу
-    df = original_df.iloc[:-1].copy().reset_index(drop=True)
+    # Исключаем незакрытую свечу
+    df = df.iloc[:-1].copy().reset_index(drop=True)
 
     if len(df) < 200:
         print("Недостаточно исторических данных")
@@ -274,51 +326,24 @@ def main():
 
     split_index = int(len(df) * TRAIN_RATIO)
 
-    if split_index < 100 or len(df) - split_index < 100:
-        print("Недостаточно данных для двух периодов")
-        return
+    print(f"\nВсего свечей: {len(df)}")
+    print(f"Контрольный период: {df.iloc[split_index]['timestamp']}")
+    print(f"Последняя свеча: {df.iloc[-1]['timestamp']}")
 
-    print(f"\nВсего закрытых свечей: {len(df)}")
-    print(f"Разделение на индексе: {split_index}")
-
-    print(
-        f"Период настройки: {df.iloc[60]['timestamp']} — "
-        f"{df.iloc[split_index - 1]['timestamp']}"
-    )
-
-    print(
-        f"Контрольный период: {df.iloc[split_index]['timestamp']} — "
-        f"{df.iloc[-1]['timestamp']}"
-    )
-
-    train_result = run_period(
-        df,
-        60,
-        split_index
-    )
-
-    test_result = run_period(
+    result = run_period(
         df,
         split_index,
         len(df)
     )
 
-    print_results("ПЕРИОД НАСТРОЙКИ", train_result)
-    print_results("КОНТРОЛЬНЫЙ ПЕРИОД — НОВЫЕ ДАННЫЕ", test_result)
+    print_summary(
+        "КОНТРОЛЬНЫЙ ПЕРИОД",
+        result
+    )
 
-    print("\n" + "=" * 45)
-    print("ИТОГ BACKTEST 4.0")
-    print("=" * 45)
+    print_trade_log(result["trades"])
 
-    if test_result["profit"] > 0:
-        print("Контрольный период: стратегия в плюсе")
-    else:
-        print("Контрольный период: стратегия в минусе")
-
-    if test_result["profit_factor"] > 1:
-        print("Profit Factor контрольного периода выше 1")
-    else:
-        print("Profit Factor контрольного периода не выше 1")
+    print("\nBACKTEST 5.0 ЗАВЕРШЁН")
 
 
 if __name__ == "__main__":
