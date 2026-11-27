@@ -26,3 +26,11 @@ jobs:
 
       - name: Run bot
         run: python main.py
+
+      - name: Save virtual portfolio
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add data/portfolio.json
+          git diff --cached --quiet || git commit -m "Update virtual portfolio"
+          git push
