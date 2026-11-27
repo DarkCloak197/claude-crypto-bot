@@ -11,6 +11,9 @@ RISK_PER_TRADE = 0.01
 
 
 def calculate_drawdown(history):
+    if not history:
+        return 0.0
+
     peak = history[0]
     max_drawdown = 0.0
 
@@ -24,12 +27,23 @@ def calculate_drawdown(history):
     return max_drawdown
 
 
+def close_position(balance, position, price):
+    gross = position["quantity"] * price
+    fee = gross * FEE_RATE
+    proceeds = gross - fee
+
+    profit = proceeds - position["cost"]
+    balance += proceeds
+
+    return balance, profit
+
+
 def backtest_symbol(symbol, original_df):
     if len(original_df) < 100:
         print(f"{symbol}: недостаточно данных")
         return
 
-    # Исключаем незакрытую дневную свечу
+    # Не используем незакрытую дневную свечу
     df = original_df.iloc[:-1].copy().reset_index(drop=True)
     df = calculate_indicators(df)
 
@@ -39,16 +53,18 @@ def backtest_symbol(symbol, original_df):
 
     balance = INITIAL_BALANCE
     position = None
+
     trades = []
     equity_history = [INITIAL_BALANCE]
 
-    # Buy & Hold: покупка на первом тестовом открытии
+    # BUY & HOLD: покупка на первом тестовом открытии
     first_price = float(df.iloc[60]["open"])
+
     buy_quantity = INITIAL_BALANCE / (
         first_price * (1 + FEE_RATE)
     )
 
-    buy_hold_equity = []
+    buy_hold_history = [INITIAL_BALANCE]
 
     for i in range(60, len(df)):
         row = df.iloc[i]
@@ -58,20 +74,22 @@ def backtest_symbol(symbol, original_df):
         low = float(row["low"])
         close = float(row["close"])
 
-        # Сигнал только по уже закрытой предыдущей свече
+        # Сигнал только по предыдущим закрытым свечам
         signal = generate_signal(df.iloc[:i])
 
+        had_position = position is not None
+        closed_this_candle = False
+
+        # Проверяем уже открытую позицию
         if position is not None:
             entry = position["entry"]
-            quantity = position["quantity"]
-
             stop_price = entry * (1 - STOP_LOSS)
             take_price = entry * (1 + TAKE_PROFIT)
 
             exit_price = None
             reason = None
 
-            # Проверяем гэп через стоп или тейк на открытии
+            # Сначала проверяем гэп на открытии
             if open_price <= stop_price:
                 exit_price = open_price
                 reason = "STOP-LOSS GAP"
@@ -80,8 +98,16 @@ def backtest_symbol(symbol, original_df):
                 exit_price = open_price
                 reason = "TAKE-PROFIT GAP"
 
-            # Если обе границы достигнуты за день,
-            # считаем первым стоп-лосс
+            # Сигнал SELL исполняется на открытии
+            elif signal == "SELL":
+                exit_price = open_price
+                reason = "SIGNAL"
+
+            # Затем проверяем диапазон свечи
+            elif low <= stop_price and high >= take_price:
+                exit_price = stop_price
+                reason = "STOP-LOSS (BOTH HIT)"
+
             elif low <= stop_price:
                 exit_price = stop_price
                 reason = "STOP-LOSS"
@@ -90,23 +116,25 @@ def backtest_symbol(symbol, original_df):
                 exit_price = take_price
                 reason = "TAKE-PROFIT"
 
-            elif signal == "SELL":
-                exit_price = open_price
-                reason = "SIGNAL"
-
             if exit_price is not None:
-                gross = quantity * exit_price
-                exit_fee = gross * FEE_RATE
-                proceeds = gross - exit_fee
-
-                profit = proceeds - position["cost"]
-                balance += proceeds
+                balance, profit = close_position(
+                    balance,
+                    position,
+                    exit_price
+                )
 
                 trades.append(profit)
                 position = None
+                closed_this_candle = True
 
-        # Если позиции нет, открываем её по сигналу
-        if position is None and signal == "BUY":
+        # Открываем позицию, только если её не было
+        # в начале свечи и она не закрывалась сегодня
+        if (
+            position is None
+            and not had_position
+            and not closed_this_candle
+            and signal == "BUY"
+        ):
             risk_amount = balance * RISK_PER_TRADE
             stop_distance = open_price * STOP_LOSS
 
@@ -124,7 +152,34 @@ def backtest_symbol(symbol, original_df):
                     "cost": total_cost
                 }
 
-        # Стоимость портфеля на закрытии дня
+        # Проверяем стоп и тейк также в день открытия
+        if position is not None and not had_position:
+            entry = position["entry"]
+            stop_price = entry * (1 - STOP_LOSS)
+            take_price = entry * (1 + TAKE_PROFIT)
+
+            exit_price = None
+
+            if low <= stop_price and high >= take_price:
+                exit_price = stop_price
+
+            elif low <= stop_price:
+                exit_price = stop_price
+
+            elif high >= take_price:
+                exit_price = take_price
+
+            if exit_price is not None:
+                balance, profit = close_position(
+                    balance,
+                    position,
+                    exit_price
+                )
+
+                trades.append(profit)
+                position = None
+
+        # Ежедневная оценка стоимости портфеля
         equity = balance
 
         if position is not None:
@@ -132,27 +187,26 @@ def backtest_symbol(symbol, original_df):
 
         equity_history.append(equity)
 
-        # Buy & Hold с учётом комиссии продажи
-        buy_hold_value = (
-            buy_quantity * close * (1 - FEE_RATE)
-        )
-        buy_hold_equity.append(buy_hold_value)
+        # Buy & Hold: комиссия продажи учитывается
+        # только при окончательной ликвидации
+        buy_hold_value = buy_quantity * close
+        buy_hold_history.append(buy_hold_value)
 
     # Закрываем оставшуюся позицию в конце теста
     if position is not None:
         final_price = float(df.iloc[-1]["close"])
 
-        gross = position["quantity"] * final_price
-        exit_fee = gross * FEE_RATE
-        proceeds = gross - exit_fee
+        balance, profit = close_position(
+            balance,
+            position,
+            final_price
+        )
 
-        profit = proceeds - position["cost"]
-        balance += proceeds
         trades.append(profit)
-
+        position = None
         equity_history.append(balance)
 
-    # Итоговые показатели
+    # Итоговая статистика
     wins = [trade for trade in trades if trade > 0]
     losses = [trade for trade in trades if trade < 0]
 
@@ -193,8 +247,6 @@ def backtest_symbol(symbol, original_df):
         buy_quantity * final_price * (1 - FEE_RATE)
     )
 
-    buy_hold_history = [INITIAL_BALANCE] + buy_hold_equity
-
     strategy_profit = balance - INITIAL_BALANCE
     buy_hold_profit = buy_hold_final - INITIAL_BALANCE
 
@@ -210,18 +262,20 @@ def backtest_symbol(symbol, original_df):
     print(f"Начальный баланс: {INITIAL_BALANCE:.2f} USDT")
     print(f"Конечный баланс: {balance:.2f} USDT")
     print(f"Результат: {strategy_profit:+.2f} USDT")
+    print(f"Доходность: {strategy_profit / INITIAL_BALANCE * 100:+.2f}%")
     print(f"Сделок: {len(trades)}")
     print(f"Прибыльных: {len(wins)}")
     print(f"Убыточных: {len(losses)}")
 
     if profit_factor == float("inf"):
-        print("Profit Factor: бесконечность (нет убытков)")
+        print("Profit Factor: бесконечность")
     else:
         print(f"Profit Factor: {profit_factor:.2f}")
 
     print(f"Средняя прибыль: {average_win:+.2f} USDT")
     print(f"Средний убыток: {average_loss:+.2f} USDT")
     print(f"Макс. серия убытков: {max_losing_streak}")
+
     print(
         f"Максимальная просадка: "
         f"{calculate_drawdown(equity_history):.2f}%"
@@ -247,7 +301,7 @@ def backtest_symbol(symbol, original_df):
 
 def main():
     print("=" * 45)
-    print("CLAUDE CRYPTO BOT — BACKTEST 2.0")
+    print("CLAUDE CRYPTO BOT — BACKTEST 3.0")
     print("=" * 45)
 
     market_data = get_all_market_data()
