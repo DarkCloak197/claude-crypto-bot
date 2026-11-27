@@ -17,7 +17,7 @@ def get_market_data(symbol):
     candles = exchange.fetch_ohlcv(
         symbol,
         timeframe=TIMEFRAME,
-        limit=200
+        limit=1000
     )
 
     df = pd.DataFrame(
