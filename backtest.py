@@ -3,10 +3,19 @@ from data import get_all_market_data
 from indicators import add_indicators
 from strategy import generate_signal
 
-INITIAL_BALANCE = 1000.0
+
+# ==========================================
+# CLAUDE CRYPTO BOT — BACKTEST 9.0
+# ==========================================
+
+INITIAL_BALANCE = 20.0
+
 FEE_RATE = 0.001
 SLIPPAGE = 0.0005
-RISK_PER_TRADE = 0.01
+
+RISK_PER_TRADE = 0.015
+MIN_ORDER_VALUE = 5.0
+
 TRAIN_RATIO = 0.70
 ATR_MULTIPLIER = 1.5
 REWARD_RISK = 2.0
@@ -31,6 +40,8 @@ def close_position(balance, position, raw_price, date, reason):
         "exit_date": str(date),
         "entry_price": position["entry"],
         "exit_price": execution_price,
+        "quantity": position["quantity"],
+        "investment": position["investment"],
         "profit": profit,
         "reason": reason
     }
@@ -44,6 +55,9 @@ def run_backtest(df, start_index, end_index):
 
     trades = []
     equity_history = [INITIAL_BALANCE]
+
+    skipped_min_order = 0
+    skipped_insufficient_balance = 0
 
     for i in range(start_index, end_index):
         row = df.iloc[i]
@@ -59,7 +73,10 @@ def run_backtest(df, start_index, end_index):
         had_position = position is not None
         closed_this_candle = False
 
-        # Управление открытой позицией
+        # ==================================
+        # УПРАВЛЕНИЕ ОТКРЫТОЙ ПОЗИЦИЕЙ
+        # ==================================
+
         if position is not None:
             stop_price = position["stop_price"]
             take_price = position["take_price"]
@@ -104,7 +121,10 @@ def run_backtest(df, start_index, end_index):
                 position = None
                 closed_this_candle = True
 
-        # Открытие новой позиции
+        # ==================================
+        # ОТКРЫТИЕ НОВОЙ ПОЗИЦИИ
+        # ==================================
+
         if (
             position is None
             and not had_position
@@ -118,15 +138,16 @@ def run_backtest(df, start_index, end_index):
 
             if 0 < stop_distance < entry_price:
                 stop_price = entry_price - stop_distance
+
                 take_price = (
                     entry_price + stop_distance * REWARD_RISK
                 )
 
-                # Риск учитывает комиссии и проскальзывание
                 estimated_stop_exit = (
                     stop_price * (1 - SLIPPAGE)
                 )
 
+                # Риск с учётом комиссии и проскальзывания
                 risk_per_unit = (
                     entry_price * (1 + FEE_RATE)
                     - estimated_stop_exit * (1 - FEE_RATE)
@@ -134,25 +155,39 @@ def run_backtest(df, start_index, end_index):
 
                 if risk_per_unit > 0:
                     risk_amount = balance * RISK_PER_TRADE
+
                     quantity = risk_amount / risk_per_unit
 
                     investment = quantity * entry_price
+
                     entry_fee = investment * FEE_RATE
                     total_cost = investment + entry_fee
 
-                    if total_cost <= balance:
+                    # Не открываем ордер меньше установленного минимума
+                    if investment < MIN_ORDER_VALUE:
+                        skipped_min_order += 1
+
+                    # Не тратим больше доступного баланса
+                    elif total_cost > balance:
+                        skipped_insufficient_balance += 1
+
+                    else:
                         balance -= total_cost
 
                         position = {
                             "entry": entry_price,
                             "entry_date": str(date),
                             "quantity": quantity,
+                            "investment": investment,
                             "cost": total_cost,
                             "stop_price": stop_price,
                             "take_price": take_price
                         }
 
-        # Проверка стопа и тейка в день входа
+        # ==================================
+        # ПРОВЕРКА СТОПА И ТЕЙКА В ДЕНЬ ВХОДА
+        # ==================================
+
         if position is not None and not had_position:
             stop_price = position["stop_price"]
             take_price = position["take_price"]
@@ -184,7 +219,10 @@ def run_backtest(df, start_index, end_index):
                 trades.append(trade)
                 position = None
 
-        # Оценка капитала с учётом расходов при выходе
+        # ==================================
+        # РАСЧЁТ ТЕКУЩЕГО КАПИТАЛА
+        # ==================================
+
         equity = balance
 
         if position is not None:
@@ -196,7 +234,10 @@ def run_backtest(df, start_index, end_index):
 
         equity_history.append(equity)
 
-    # Закрываем позицию в конце теста
+    # ==================================
+    # ЗАКРЫТИЕ ПОЗИЦИИ В КОНЦЕ ТЕСТА
+    # ==================================
+
     if position is not None:
         final_row = df.iloc[end_index - 1]
 
@@ -214,12 +255,19 @@ def run_backtest(df, start_index, end_index):
     return {
         "balance": balance,
         "trades": trades,
-        "equity_history": equity_history
+        "equity_history": equity_history,
+        "skipped_min_order": skipped_min_order,
+        "skipped_insufficient_balance": skipped_insufficient_balance
     }
 
 
+# ==========================================
+# BUY AND HOLD
+# ==========================================
+
 def run_buy_and_hold(df, start_index, end_index):
     first_open = float(df.iloc[start_index]["open"])
+
     entry_price = first_open * (1 + SLIPPAGE)
 
     quantity = INITIAL_BALANCE / (
@@ -237,13 +285,15 @@ def run_buy_and_hold(df, start_index, end_index):
 
         history.append(quantity * liquidation_price)
 
-    final_balance = history[-1]
-
     return {
-        "balance": final_balance,
+        "balance": history[-1],
         "history": history
     }
 
+
+# ==========================================
+# МАКСИМАЛЬНАЯ ПРОСАДКА
+# ==========================================
 
 def calculate_drawdown(history):
     peak = history[0]
@@ -259,6 +309,10 @@ def calculate_drawdown(history):
     return max_drawdown
 
 
+# ==========================================
+# СТАТИСТИКА
+# ==========================================
+
 def print_results(result):
     trades = result["trades"]
 
@@ -268,28 +322,61 @@ def print_results(result):
     gross_profit = sum(wins)
     gross_loss = abs(sum(losses))
 
-    profit_factor = (
-        gross_profit / gross_loss
-        if gross_loss > 0
+    if gross_loss > 0:
+        profit_factor = gross_profit / gross_loss
+    elif gross_profit > 0:
+        profit_factor = float("inf")
+    else:
+        profit_factor = 0.0
+
+    total_trades = len(trades)
+
+    win_rate = (
+        len(wins) / total_trades * 100
+        if total_trades > 0
         else 0.0
     )
 
+    net_profit = result["balance"] - INITIAL_BALANCE
+
     print("\n" + "=" * 55)
-    print("ATR STOP 1.5x — WITH COSTS")
+    print("BACKTEST 9.0 — ATR 1.5x")
     print("=" * 55)
 
+    print(f"Начальный баланс: {INITIAL_BALANCE:.2f} USDT")
     print(f"Конечный баланс: {result['balance']:.2f} USDT")
+    print(f"Чистый результат: {net_profit:+.2f} USDT")
+
     print(
-        f"Результат: "
-        f"{result['balance'] - INITIAL_BALANCE:+.2f} USDT"
+        f"Доходность: "
+        f"{net_profit / INITIAL_BALANCE * 100:+.2f}%"
     )
-    print(f"Сделок: {len(trades)}")
+
+    print(f"Всего сделок: {total_trades}")
     print(f"Прибыльных: {len(wins)}")
     print(f"Убыточных: {len(losses)}")
-    print(f"Profit Factor: {profit_factor:.2f}")
+    print(f"Процент прибыльных: {win_rate:.2f}%")
+
+    if profit_factor == float("inf"):
+        print("Profit Factor: бесконечность (убытков нет)")
+    else:
+        print(f"Profit Factor: {profit_factor:.2f}")
+
     print(
         f"Максимальная просадка: "
         f"{calculate_drawdown(result['equity_history']):.2f}%"
+    )
+
+    print("\nПРОПУЩЕННЫЕ СИГНАЛЫ")
+
+    print(
+        f"Ордер меньше {MIN_ORDER_VALUE:.2f} USDT: "
+        f"{result['skipped_min_order']}"
+    )
+
+    print(
+        f"Недостаточно баланса: "
+        f"{result['skipped_insufficient_balance']}"
     )
 
     print("\nЖУРНАЛ СДЕЛОК")
@@ -299,20 +386,28 @@ def print_results(result):
             f"{number}. "
             f"{trade['entry_date']} -> {trade['exit_date']} | "
             f"{trade['reason']} | "
-            f"{trade['profit']:+.2f} USDT"
+            f"Сумма: {trade['investment']:.2f} USDT | "
+            f"Результат: {trade['profit']:+.2f} USDT"
         )
 
 
+# ==========================================
+# MAIN
+# ==========================================
+
 def main():
     print("=" * 55)
-    print("CLAUDE CRYPTO BOT — BACKTEST 8.0")
-    print("BTC — OUT-OF-SAMPLE WITH TRADING COSTS")
+    print("CLAUDE CRYPTO BOT — BACKTEST 9.0")
+    print("BTC — OUT-OF-SAMPLE SIMULATION")
     print("=" * 55)
 
+    print(f"Начальный баланс: {INITIAL_BALANCE:.2f} USDT")
+    print(f"Риск на сделку: {RISK_PER_TRADE * 100:.2f}%")
+    print(f"Минимальный ордер: {MIN_ORDER_VALUE:.2f} USDT")
     print(f"Комиссия: {FEE_RATE * 100:.2f}% на сторону")
     print(f"Проскальзывание: {SLIPPAGE * 100:.2f}% на сторону")
-    print(f"Риск: {RISK_PER_TRADE * 100:.2f}%")
     print(f"ATR multiplier: {ATR_MULTIPLIER}")
+    print(f"Соотношение риск/прибыль: 1:{REWARD_RISK}")
 
     market_data = get_all_market_data()
 
@@ -337,6 +432,9 @@ def main():
     end_index = len(df)
 
     print(f"\nВсего закрытых свечей: {len(df)}")
+    print(f"Обучающая часть: {split_index}")
+    print(f"Тестовая часть: {len(df) - split_index}")
+
     print(f"Начало теста: {df.iloc[start_index]['timestamp']}")
     print(f"Конец теста: {df.iloc[end_index - 1]['timestamp']}")
 
@@ -348,6 +446,10 @@ def main():
 
     print_results(result)
 
+    # ==================================
+    # СРАВНЕНИЕ С BUY AND HOLD
+    # ==================================
+
     benchmark = run_buy_and_hold(
         df,
         start_index,
@@ -358,14 +460,16 @@ def main():
     print("BUY & HOLD — BTC")
     print("=" * 55)
 
-    print(
-        f"Конечный баланс: "
-        f"{benchmark['balance']:.2f} USDT"
-    )
+    print(f"Конечный баланс: {benchmark['balance']:.2f} USDT")
 
     print(
         f"Результат: "
         f"{benchmark['balance'] - INITIAL_BALANCE:+.2f} USDT"
+    )
+
+    print(
+        f"Доходность: "
+        f"{(benchmark['balance'] / INITIAL_BALANCE - 1) * 100:+.2f}%"
     )
 
     print(
@@ -374,7 +478,8 @@ def main():
     )
 
     print("\n" + "=" * 55)
-    print("BACKTEST 8.0 ЗАВЕРШЁН")
+    print("BACKTEST 9.0 ЗАВЕРШЁН")
+    print("РЕАЛЬНЫЕ ОРДЕРА НЕ ОТПРАВЛЯЮТСЯ")
     print("=" * 55)
 
 
