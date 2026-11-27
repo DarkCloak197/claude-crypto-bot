@@ -9,7 +9,7 @@ from strategy import generate_signal
 # BTC/USDT — ATR ROBUSTNESS TEST
 # ==========================================
 
-INITIAL_BALANCE = 20.0
+INITIAL_BALANCE = 50.0
 
 FEE_RATE = 0.001
 SLIPPAGE = 0.0005
