@@ -1,448 +1,121 @@
 
+import pandas as pd
+
 from data import get_all_market_data
 from indicators import add_indicators
 from strategy import generate_signal
-import pandas as pd
 
 
-# ==================================================
-# CLAUDE CRYPTO BOT — BACKTEST 12.0
-# BTC/USDT — ADX FILTER TEST
-# ==================================================
+# ============================================================
+# BACKTEST 13.0 — COST ROBUSTNESS + TRADE JOURNAL
+# ============================================================
 
 INITIAL_BALANCE = 50.0
-
-FEE_RATE = 0.001
-SLIPPAGE = 0.0005
-
 RISK_PER_TRADE = 0.015
 MIN_ORDER_VALUE = 5.0
 
 ATR_MULTIPLIER = 1.5
 REWARD_RISK = 2.0
+ADX_PERIOD = 14
+ADX_THRESHOLD = 25
 
 NUMBER_OF_PERIODS = 3
-ADX_PERIOD = 14
 
-ENTRY_FILTERS = [
-    {
-        "name": "BASE",
-        "min_adx": None
+COST_SCENARIOS = {
+    "NORMAL": {
+        "fee": 0.001,
+        "slippage": 0.0005,
     },
-    {
-        "name": "ADX_20",
-        "min_adx": 20.0
+    "ELEVATED": {
+        "fee": 0.0015,
+        "slippage": 0.001,
     },
-    {
-        "name": "ADX_25",
-        "min_adx": 25.0
-    }
-]
+    "STRESS": {
+        "fee": 0.002,
+        "slippage": 0.0015,
+    },
+}
+
+STRATEGIES = ["BASE", "ADX_25"]
 
 
-# ==================================================
-# ADX CALCULATION
-# ==================================================
+# ============================================================
+# ADX
+# ============================================================
 
 def add_adx(df, period=14):
-    high = df["high"].astype(float)
-    low = df["low"].astype(float)
-    close = df["close"].astype(float)
+    df = df.copy()
 
-    previous_high = high.shift(1)
-    previous_low = low.shift(1)
+    high = df["high"]
+    low = df["low"]
+    close = df["close"]
+
+    up_move = high.diff()
+    down_move = -low.diff()
+
+    plus_dm = pd.Series(0.0, index=df.index)
+    minus_dm = pd.Series(0.0, index=df.index)
+
+    plus_condition = (up_move > down_move) & (up_move > 0)
+    minus_condition = (down_move > up_move) & (down_move > 0)
+
+    plus_dm.loc[plus_condition] = up_move.loc[plus_condition]
+    minus_dm.loc[minus_condition] = down_move.loc[minus_condition]
+
     previous_close = close.shift(1)
 
-    up_move = high - previous_high
-    down_move = previous_low - low
-
-    plus_dm = pd.Series(
-        0.0, index=df.index
-    )
-
-    minus_dm = pd.Series(
-        0.0, index=df.index
-    )
-
-    plus_dm[
-        (up_move > down_move) & (up_move > 0)
-    ] = up_move[
-        (up_move > down_move) & (up_move > 0)
-    ]
-
-    minus_dm[
-        (down_move > up_move) & (down_move > 0)
-    ] = down_move[
-        (down_move > up_move) & (down_move > 0)
-    ]
-
-    tr1 = high - low
-    tr2 = (high - previous_close).abs()
-    tr3 = (low - previous_close).abs()
-
-    true_range = pd.concat(
-        [tr1, tr2, tr3],
-        axis=1
+    tr = pd.concat(
+        [
+            high - low,
+            (high - previous_close).abs(),
+            (low - previous_close).abs(),
+        ],
+        axis=1,
     ).max(axis=1)
 
-    # Сглаживание Уайлдера
-    alpha = 1.0 / period
-
-    atr = true_range.ewm(
-        alpha=alpha,
+    smoothed_tr = tr.ewm(
+        alpha=1 / period,
         adjust=False,
-        min_periods=period
+        min_periods=period,
     ).mean()
 
     smoothed_plus = plus_dm.ewm(
-        alpha=alpha,
+        alpha=1 / period,
         adjust=False,
-        min_periods=period
+        min_periods=period,
     ).mean()
 
     smoothed_minus = minus_dm.ewm(
-        alpha=alpha,
+        alpha=1 / period,
         adjust=False,
-        min_periods=period
+        min_periods=period,
     ).mean()
 
-    plus_di = 100 * smoothed_plus / atr
-    minus_di = 100 * smoothed_minus / atr
+    plus_di = 100 * smoothed_plus / smoothed_tr
+    minus_di = 100 * smoothed_minus / smoothed_tr
 
-    denominator = plus_di + minus_di
+    denominator = (plus_di + minus_di).replace(0, float("nan"))
 
-    dx = (
-        100
-        * (plus_di - minus_di).abs()
-        / denominator.replace(0, float("nan"))
-    )
+    dx = 100 * (plus_di - minus_di).abs() / denominator
 
-    adx = dx.ewm(
-        alpha=alpha,
+    df["ADX"] = dx.ewm(
+        alpha=1 / period,
         adjust=False,
-        min_periods=period
+        min_periods=period,
     ).mean()
-
-    df = df.copy()
-    df["ADX"] = adx
 
     return df
 
 
-# ==================================================
-# ADX FILTER
-# ==================================================
-
-def passes_adx_filter(row, entry_filter):
-    minimum = entry_filter["min_adx"]
-
-    if minimum is None:
-        return True
-
-    adx = row["ADX"]
-
-    if pd.isna(adx):
-        return False
-
-    return float(adx) >= minimum
-
-
-# ==================================================
-# EXECUTION
-# ==================================================
-
-def execute_exit_price(price):
-    return price * (1 - SLIPPAGE)
-
-
-def close_position(balance, position, raw_price, date, reason):
-    execution_price = execute_exit_price(raw_price)
-
-    gross = position["quantity"] * execution_price
-    exit_fee = gross * FEE_RATE
-    proceeds = gross - exit_fee
-
-    profit = proceeds - position["cost"]
-    balance += proceeds
-
-    trade = {
-        "entry_date": str(position["entry_date"]),
-        "exit_date": str(date),
-        "investment": position["investment"],
-        "profit": profit,
-        "reason": reason
-    }
-
-    return balance, trade
-
-
-# ==================================================
-# BACKTEST ENGINE
-# ==================================================
-
-def run_backtest(
-    df,
-    start_index,
-    end_index,
-    entry_filter
-):
-    balance = INITIAL_BALANCE
-    position = None
-
-    trades = []
-    equity_history = [INITIAL_BALANCE]
-
-    skipped_min_order = 0
-    skipped_balance = 0
-    filtered_signals = 0
-
-    for i in range(start_index, end_index):
-        row = df.iloc[i]
-
-        open_price = float(row["open"])
-        high = float(row["high"])
-        low = float(row["low"])
-        close = float(row["close"])
-        date = row["timestamp"]
-
-        # Только свечи до текущей
-        history = df.iloc[:i]
-        signal = generate_signal(history)
-
-        had_position = position is not None
-        closed_this_candle = False
-
-        # ======================================
-        # POSITION MANAGEMENT
-        # ======================================
-
-        if position is not None:
-            stop_price = position["stop_price"]
-            take_price = position["take_price"]
-
-            exit_price = None
-            reason = None
-
-            if open_price <= stop_price:
-                exit_price = open_price
-                reason = "STOP-LOSS GAP"
-
-            elif open_price >= take_price:
-                exit_price = open_price
-                reason = "TAKE-PROFIT GAP"
-
-            elif signal == "SELL":
-                exit_price = open_price
-                reason = "SIGNAL SELL"
-
-            elif low <= stop_price and high >= take_price:
-                exit_price = stop_price
-                reason = "STOP-LOSS BOTH HIT"
-
-            elif low <= stop_price:
-                exit_price = stop_price
-                reason = "STOP-LOSS"
-
-            elif high >= take_price:
-                exit_price = take_price
-                reason = "TAKE-PROFIT"
-
-            if exit_price is not None:
-                balance, trade = close_position(
-                    balance,
-                    position,
-                    exit_price,
-                    date,
-                    reason
-                )
-
-                trades.append(trade)
-                position = None
-                closed_this_candle = True
-
-        # ======================================
-        # ENTRY
-        # ======================================
-
-        if (
-            position is None
-            and not had_position
-            and not closed_this_candle
-            and signal == "BUY"
-        ):
-            previous_row = df.iloc[i - 1]
-
-            if not passes_adx_filter(
-                previous_row,
-                entry_filter
-            ):
-                filtered_signals += 1
-
-            else:
-                previous_atr = float(previous_row["ATR"])
-
-                entry_price = open_price * (1 + SLIPPAGE)
-                stop_distance = previous_atr * ATR_MULTIPLIER
-
-                if 0 < stop_distance < entry_price:
-                    stop_price = entry_price - stop_distance
-
-                    take_price = (
-                        entry_price
-                        + stop_distance * REWARD_RISK
-                    )
-
-                    estimated_stop_exit = (
-                        stop_price * (1 - SLIPPAGE)
-                    )
-
-                    risk_per_unit = (
-                        entry_price * (1 + FEE_RATE)
-                        - estimated_stop_exit * (1 - FEE_RATE)
-                    )
-
-                    if risk_per_unit > 0:
-                        risk_amount = balance * RISK_PER_TRADE
-
-                        quantity = risk_amount / risk_per_unit
-
-                        investment = quantity * entry_price
-                        entry_fee = investment * FEE_RATE
-                        total_cost = investment + entry_fee
-
-                        if investment < MIN_ORDER_VALUE:
-                            skipped_min_order += 1
-
-                        elif total_cost > balance:
-                            skipped_balance += 1
-
-                        else:
-                            balance -= total_cost
-
-                            position = {
-                                "entry": entry_price,
-                                "entry_date": date,
-                                "quantity": quantity,
-                                "investment": investment,
-                                "cost": total_cost,
-                                "stop_price": stop_price,
-                                "take_price": take_price
-                            }
-
-        # ======================================
-        # ENTRY CANDLE STOP / TAKE CHECK
-        # ======================================
-
-        if position is not None and not had_position:
-            stop_price = position["stop_price"]
-            take_price = position["take_price"]
-
-            exit_price = None
-            reason = None
-
-            if low <= stop_price and high >= take_price:
-                exit_price = stop_price
-                reason = "STOP-LOSS BOTH HIT"
-
-            elif low <= stop_price:
-                exit_price = stop_price
-                reason = "STOP-LOSS"
-
-            elif high >= take_price:
-                exit_price = take_price
-                reason = "TAKE-PROFIT"
-
-            if exit_price is not None:
-                balance, trade = close_position(
-                    balance,
-                    position,
-                    exit_price,
-                    date,
-                    reason
-                )
-
-                trades.append(trade)
-                position = None
-
-        # ======================================
-        # EQUITY
-        # ======================================
-
-        equity = balance
-
-        if position is not None:
-            liquidation_price = (
-                close * (1 - SLIPPAGE) * (1 - FEE_RATE)
-            )
-
-            equity += position["quantity"] * liquidation_price
-
-        equity_history.append(equity)
-
-    # ======================================
-    # CLOSE AT END OF PERIOD
-    # ======================================
-
-    if position is not None:
-        final_row = df.iloc[end_index - 1]
-
-        balance, trade = close_position(
-            balance,
-            position,
-            float(final_row["close"]),
-            final_row["timestamp"],
-            "END OF PERIOD"
-        )
-
-        trades.append(trade)
-        equity_history[-1] = balance
-
-    return {
-        "balance": balance,
-        "trades": trades,
-        "equity_history": equity_history,
-        "skipped_min_order": skipped_min_order,
-        "skipped_balance": skipped_balance,
-        "filtered_signals": filtered_signals
-    }
-
-
-# ==================================================
-# DRAWDOWN
-# ==================================================
-
-def calculate_drawdown(history):
-    peak = history[0]
-    max_drawdown = 0.0
-
-    for equity in history:
-        peak = max(peak, equity)
-
-        if peak > 0:
-            drawdown = (peak - equity) / peak * 100
-            max_drawdown = max(max_drawdown, drawdown)
-
-    return max_drawdown
-
-
-# ==================================================
+# ============================================================
 # METRICS
-# ==================================================
+# ============================================================
 
-def calculate_metrics(result):
-    trades = result["trades"]
+def calculate_metrics(initial_balance, final_balance, trades, equity_curve):
+    profits = [trade["net_profit"] for trade in trades]
 
-    wins = [
-        trade["profit"]
-        for trade in trades
-        if trade["profit"] > 0
-    ]
-
-    losses = [
-        trade["profit"]
-        for trade in trades
-        if trade["profit"] < 0
-    ]
+    wins = [p for p in profits if p > 0]
+    losses = [p for p in profits if p <= 0]
 
     gross_profit = sum(wins)
     gross_loss = abs(sum(losses))
@@ -454,234 +127,414 @@ def calculate_metrics(result):
     else:
         profit_factor = 0.0
 
-    net_profit = result["balance"] - INITIAL_BALANCE
+    peak = initial_balance
+    max_drawdown = 0.0
+
+    for equity in equity_curve:
+        peak = max(peak, equity)
+
+        if peak > 0:
+            drawdown = (peak - equity) / peak * 100
+            max_drawdown = max(max_drawdown, drawdown)
+
+    net_profit = final_balance - initial_balance
+    return_percent = net_profit / initial_balance * 100
 
     return {
-        "balance": result["balance"],
-        "profit": net_profit,
-        "return_pct": net_profit / INITIAL_BALANCE * 100,
+        "final_balance": final_balance,
+        "net_profit": net_profit,
+        "return_percent": return_percent,
         "trades": len(trades),
         "wins": len(wins),
         "losses": len(losses),
         "profit_factor": profit_factor,
-        "drawdown": calculate_drawdown(
-            result["equity_history"]
-        ),
-        "skipped_min_order": result["skipped_min_order"],
-        "skipped_balance": result["skipped_balance"],
-        "filtered_signals": result["filtered_signals"]
+        "drawdown": max_drawdown,
     }
 
 
-# ==================================================
-# PERIOD CREATION
-# ==================================================
+# ============================================================
+# BACKTEST ENGINE
+# ============================================================
 
-def create_periods(df):
-    total = len(df)
-    periods = []
+def run_backtest(
+    df,
+    start_index,
+    end_index,
+    strategy_name,
+    fee_rate,
+    slippage,
+):
+    balance = INITIAL_BALANCE
+    position = None
 
-    for period_number in range(NUMBER_OF_PERIODS):
-        start = period_number * total // NUMBER_OF_PERIODS
-        end = (period_number + 1) * total // NUMBER_OF_PERIODS
+    trades = []
+    equity_curve = [balance]
 
-        if end > start:
-            periods.append({
-                "number": period_number + 1,
-                "start": start,
-                "end": end
-            })
+    filtered_signals = 0
+    skipped_min_order = 0
+    skipped_balance = 0
 
-    return periods
+    for i in range(start_index, end_index):
+        candle = df.iloc[i]
+        previous = df.iloc[i - 1]
 
+        signal = generate_signal(df.iloc[:i])
 
-# ==================================================
-# PRINT RESULT
-# ==================================================
+        # ----------------------------------------------------
+        # EXIT
+        # ----------------------------------------------------
 
-def print_result(period, entry_filter, result):
-    metrics = calculate_metrics(result)
+        if position is not None:
+            exit_price = None
+            exit_reason = None
 
-    print(
-        f"\nПериод {period['number']} | "
-        f"Фильтр: {entry_filter['name']}"
+            # Консервативное допущение:
+            # если стоп и цель задеты одной свечой,
+            # считаем, что первым сработал стоп.
+            if candle["low"] <= position["stop"]:
+                exit_price = min(
+                    position["stop"],
+                    candle["open"],
+                )
+                exit_reason = "STOP"
+
+            elif candle["high"] >= position["target"]:
+                exit_price = position["target"]
+                exit_reason = "TAKE_PROFIT"
+
+            if exit_price is not None:
+                executed_exit = exit_price * (1 - slippage)
+
+                gross_exit = executed_exit * position["quantity"]
+                exit_fee = gross_exit * fee_rate
+
+                net_received = gross_exit - exit_fee
+
+                net_profit = (
+                    net_received
+                    - position["entry_cost"]
+                )
+
+                balance += net_received
+
+                trades.append({
+                    "entry_date": position["entry_date"],
+                    "exit_date": candle["timestamp"],
+                    "entry_price": position["entry_price"],
+                    "exit_price": executed_exit,
+                    "quantity": position["quantity"],
+                    "stop": position["stop"],
+                    "target": position["target"],
+                    "exit_reason": exit_reason,
+                    "entry_cost": position["entry_cost"],
+                    "exit_fee": exit_fee,
+                    "net_profit": net_profit,
+                    "balance_after": balance,
+                })
+
+                position = None
+
+        # ----------------------------------------------------
+        # ENTRY
+        # ----------------------------------------------------
+
+        if position is None and signal == "BUY":
+
+            if strategy_name == "ADX_25":
+                adx_value = previous["ADX"]
+
+                if pd.isna(adx_value) or adx_value < ADX_THRESHOLD:
+                    filtered_signals += 1
+                    equity_curve.append(balance)
+                    continue
+
+            atr = previous["ATR"]
+
+            if pd.isna(atr) or atr <= 0:
+                equity_curve.append(balance)
+                continue
+
+            entry_price = candle["open"]
+
+            stop_distance = atr * ATR_MULTIPLIER
+            stop_price = entry_price - stop_distance
+
+            if stop_price <= 0:
+                equity_curve.append(balance)
+                continue
+
+            target_price = (
+                entry_price
+                + stop_distance * REWARD_RISK
+            )
+
+            executed_entry = entry_price * (1 + slippage)
+
+            risk_amount = balance * RISK_PER_TRADE
+
+            # Учитываем комиссии и проскальзывание
+            # при расчёте размера позиции.
+            risk_per_unit = (
+                executed_entry
+                - stop_price * (1 - slippage)
+                + executed_entry * fee_rate
+                + stop_price * (1 - slippage) * fee_rate
+            )
+
+            if risk_per_unit <= 0:
+                equity_curve.append(balance)
+                continue
+
+            quantity = risk_amount / risk_per_unit
+
+            entry_value = executed_entry * quantity
+            entry_fee = entry_value * fee_rate
+            total_entry_cost = entry_value + entry_fee
+
+            if entry_value < MIN_ORDER_VALUE:
+                skipped_min_order += 1
+                equity_curve.append(balance)
+                continue
+
+            if total_entry_cost > balance:
+                skipped_balance += 1
+                equity_curve.append(balance)
+                continue
+
+            balance -= total_entry_cost
+
+            position = {
+                "entry_date": candle["timestamp"],
+                "entry_price": executed_entry,
+                "quantity": quantity,
+                "stop": stop_price,
+                "target": target_price,
+                "entry_cost": total_entry_cost,
+            }
+
+        # Рыночная стоимость открытой позиции
+        # учитывается для расчёта просадки.
+        if position is not None:
+            unrealized = (
+                position["quantity"] * candle["close"]
+            )
+            equity_curve.append(balance + unrealized)
+        else:
+            equity_curve.append(balance)
+
+    # --------------------------------------------------------
+    # CLOSE OPEN POSITION AT PERIOD END
+    # --------------------------------------------------------
+
+    if position is not None:
+        last_candle = df.iloc[end_index - 1]
+
+        executed_exit = last_candle["close"] * (1 - slippage)
+
+        gross_exit = executed_exit * position["quantity"]
+        exit_fee = gross_exit * fee_rate
+        net_received = gross_exit - exit_fee
+
+        net_profit = net_received - position["entry_cost"]
+
+        balance += net_received
+
+        trades.append({
+            "entry_date": position["entry_date"],
+            "exit_date": last_candle["timestamp"],
+            "entry_price": position["entry_price"],
+            "exit_price": executed_exit,
+            "quantity": position["quantity"],
+            "stop": position["stop"],
+            "target": position["target"],
+            "exit_reason": "PERIOD_END",
+            "entry_cost": position["entry_cost"],
+            "exit_fee": exit_fee,
+            "net_profit": net_profit,
+            "balance_after": balance,
+        })
+
+        position = None
+        equity_curve.append(balance)
+
+    metrics = calculate_metrics(
+        INITIAL_BALANCE,
+        balance,
+        trades,
+        equity_curve,
     )
 
-    print(
-        f"Даты: {period['start_date']} -> "
-        f"{period['end_date']}"
-    )
-
-    print(f"Баланс: {metrics['balance']:.2f} USDT")
-    print(f"Прибыль: {metrics['profit']:+.2f} USDT")
-    print(f"Доходность: {metrics['return_pct']:+.2f}%")
-    print(f"Сделок: {metrics['trades']}")
-    print(f"Прибыльных: {metrics['wins']}")
-    print(f"Убыточных: {metrics['losses']}")
-
-    if metrics["profit_factor"] == float("inf"):
-        print("Profit Factor: бесконечность")
-    else:
-        print(
-            f"Profit Factor: "
-            f"{metrics['profit_factor']:.2f}"
-        )
-
-    print(f"Просадка: {metrics['drawdown']:.2f}%")
-    print(f"Отсеяно ADX-сигналов: {metrics['filtered_signals']}")
-
-    print(
-        f"Пропущено: минимальный ордер = "
-        f"{metrics['skipped_min_order']}, "
-        f"недостаток баланса = "
-        f"{metrics['skipped_balance']}"
-    )
+    metrics["filtered_signals"] = filtered_signals
+    metrics["skipped_min_order"] = skipped_min_order
+    metrics["skipped_balance"] = skipped_balance
+    metrics["trade_list"] = trades
 
     return metrics
 
 
-# ==================================================
-# SUMMARY
-# ==================================================
+# ============================================================
+# PRINT RESULTS
+# ============================================================
 
-def print_summary(all_results):
-    print("\n" + "=" * 115)
-    print("СВОДНАЯ ТАБЛИЦА BACKTEST 12.0")
-    print("=" * 115)
+def print_trade_journal(trades):
+    if not trades:
+        print("Сделок нет.")
+        return
 
-    print(
-        f"{'Период':<9}"
-        f"{'Фильтр':<13}"
-        f"{'Баланс':<11}"
-        f"{'Доход %':<11}"
-        f"{'Сделки':<9}"
-        f"{'PF':<9}"
-        f"{'Просадка':<11}"
-        f"{'Отсеяно':<9}"
-    )
+    print("\nЖУРНАЛ СДЕЛОК")
+    print("-" * 115)
 
-    for item in all_results:
-        metrics = item["metrics"]
-
-        pf = metrics["profit_factor"]
-
-        if pf == float("inf"):
-            pf_text = "INF"
-        else:
-            pf_text = f"{pf:.2f}"
-
+    for number, trade in enumerate(trades, 1):
         print(
-            f"{item['period']:<9}"
-            f"{item['filter']:<13}"
-            f"{metrics['balance']:<11.2f}"
-            f"{metrics['return_pct']:<11.2f}"
-            f"{metrics['trades']:<9}"
-            f"{pf_text:<9}"
-            f"{metrics['drawdown']:<11.2f}"
-            f"{metrics['filtered_signals']:<9}"
+            f"{number:02d} | "
+            f"{trade['entry_date']} -> {trade['exit_date']} | "
+            f"Вход: {trade['entry_price']:.2f} | "
+            f"Выход: {trade['exit_price']:.2f} | "
+            f"Причина: {trade['exit_reason']} | "
+            f"Результат: {trade['net_profit']:+.4f} USDT"
         )
 
-    print("=" * 115)
+
+def print_metrics(period_number, strategy, scenario, metrics):
+    print("\n" + "=" * 75)
+    print(
+        f"ПЕРИОД {period_number} | "
+        f"{strategy} | {scenario}"
+    )
+    print("=" * 75)
+
+    print(f"Баланс: {metrics['final_balance']:.4f} USDT")
+    print(f"Прибыль: {metrics['net_profit']:+.4f} USDT")
+    print(f"Доходность: {metrics['return_percent']:+.2f}%")
+    print(f"Сделок: {metrics['trades']}")
+    print(f"Прибыльных: {metrics['wins']}")
+    print(f"Убыточных: {metrics['losses']}")
+    print(f"Profit Factor: {metrics['profit_factor']:.2f}")
+    print(f"Просадка: {metrics['drawdown']:.2f}%")
+    print(f"Отсеяно сигналов: {metrics['filtered_signals']}")
+    print(f"Пропущено из-за минимального ордера: {metrics['skipped_min_order']}")
+    print(f"Пропущено из-за баланса: {metrics['skipped_balance']}")
+
+    print_trade_journal(metrics["trade_list"])
 
 
-# ==================================================
+# ============================================================
 # MAIN
-# ==================================================
+# ============================================================
 
 def main():
-    print("=" * 70)
-    print("CLAUDE CRYPTO BOT — BACKTEST 12.0")
-    print("BTC/USDT — ADX FILTER TEST")
-    print("=" * 70)
+    print("=" * 75)
+    print("CLAUDE CRYPTO BOT — BACKTEST 13.0")
+    print("BTC/USDT — COST ROBUSTNESS TEST")
+    print("=" * 75)
 
-    print(f"Баланс: {INITIAL_BALANCE:.2f} USDT")
-    print(f"Риск: {RISK_PER_TRADE * 100:.2f}%")
-    print(f"Минимальный ордер: {MIN_ORDER_VALUE:.2f} USDT")
+    print(f"Начальный баланс: {INITIAL_BALANCE:.2f} USDT")
+    print(f"Риск на сделку: {RISK_PER_TRADE * 100:.2f}%")
     print(f"ATR множитель: {ATR_MULTIPLIER}")
     print(f"Reward/Risk: {REWARD_RISK}")
-    print(f"ADX период: {ADX_PERIOD}")
-    print(f"ADX фильтры: {[20, 25]}")
-    print(f"Комиссия: {FEE_RATE * 100:.2f}% на сторону")
-    print(f"Проскальзывание: {SLIPPAGE * 100:.2f}% на сторону")
+    print(f"ADX фильтр: {ADX_THRESHOLD}")
+    print(f"Сценарии издержек: {list(COST_SCENARIOS.keys())}")
 
-    market_data = get_all_market_data()
+    print("\nЗагрузка истории BTC/USDT...")
 
-    if "BTC/USDT" not in market_data:
-        print("ОШИБКА: нет данных BTC/USDT")
-        return
+    df = get_all_market_data()
 
-    df = market_data["BTC/USDT"]
-
-    # Исключаем последнюю незакрытую свечу.
-    df = df.iloc[:-1].copy().reset_index(drop=True)
-
-    if len(df) < 300:
-        print("Недостаточно исторических данных")
-        return
+    if df is None or len(df) == 0:
+        raise ValueError("Не удалось загрузить рыночные данные.")
 
     df = add_indicators(df)
     df = add_adx(df, ADX_PERIOD)
 
-    if "ATR" not in df.columns:
-        raise ValueError("В indicators.py не найден столбец ATR")
+    # Исключаем последнюю незакрытую дневную свечу.
+    df = df.iloc[:-1].copy()
+    df = df.reset_index(drop=True)
 
-    periods = create_periods(df)
+    if len(df) < 200:
+        raise ValueError("Недостаточно исторических свечей для теста.")
 
-    all_results = []
+    print(f"Закрытых свечей: {len(df)}")
+    print(f"Последнее значение ADX: {df['ADX'].iloc[-1]:.2f}")
 
-    print(f"\nВсего закрытых свечей: {len(df)}")
+    # Разделение на три последовательных периода.
+    period_size = len(df) // NUMBER_OF_PERIODS
+
+    results = []
+
+    for period in range(NUMBER_OF_PERIODS):
+        start = period * period_size
+
+        if period == NUMBER_OF_PERIODS - 1:
+            end = len(df)
+        else:
+            end = (period + 1) * period_size
+
+        period_df = df.iloc[start:end].copy()
+
+        print("\n" + "#" * 75)
+        print(f"ИСТОРИЧЕСКИЙ ПЕРИОД {period + 1}")
+        print("#" * 75)
+        print(f"Начало: {period_df.iloc[0]['timestamp']}")
+        print(f"Конец: {period_df.iloc[-1]['timestamp']}")
+
+        for scenario_name, costs in COST_SCENARIOS.items():
+            for strategy_name in STRATEGIES:
+
+                metrics = run_backtest(
+                    df=period_df,
+                    start_index=1,
+                    end_index=len(period_df),
+                    strategy_name=strategy_name,
+                    fee_rate=costs["fee"],
+                    slippage=costs["slippage"],
+                )
+
+                print_metrics(
+                    period + 1,
+                    strategy_name,
+                    scenario_name,
+                    metrics,
+                )
+
+                results.append({
+                    "period": period + 1,
+                    "strategy": strategy_name,
+                    "scenario": scenario_name,
+                    "balance": metrics["final_balance"],
+                    "profit": metrics["net_profit"],
+                    "return": metrics["return_percent"],
+                    "trades": metrics["trades"],
+                    "profit_factor": metrics["profit_factor"],
+                    "drawdown": metrics["drawdown"],
+                })
+
+    # --------------------------------------------------------
+    # SUMMARY TABLE
+    # --------------------------------------------------------
+
+    print("\n" + "=" * 115)
+    print("СВОДНАЯ ТАБЛИЦА BACKTEST 13.0")
+    print("=" * 115)
+
+    summary = pd.DataFrame(results)
 
     print(
-        f"ADX рассчитан. "
-        f"Последнее значение: {df.iloc[-1]['ADX']:.2f}"
+        summary.to_string(
+            index=False,
+            formatters={
+                "balance": "{:.2f}".format,
+                "profit": "{:+.2f}".format,
+                "return": "{:+.2f}%".format,
+                "profit_factor": "{:.2f}".format,
+                "drawdown": "{:.2f}%".format,
+            },
+        )
     )
 
-    for period in periods:
-        start = period["start"]
-        end = period["end"]
-
-        period["start_date"] = str(
-            df.iloc[start]["timestamp"]
-        )
-
-        period["end_date"] = str(
-            df.iloc[end - 1]["timestamp"]
-        )
-
-        print("\n" + "#" * 70)
-        print(f"ИСТОРИЧЕСКИЙ ПЕРИОД {period['number']}")
-        print("#" * 70)
-
-        print(f"Начало: {period['start_date']}")
-        print(f"Конец: {period['end_date']}")
-
-        for entry_filter in ENTRY_FILTERS:
-            result = run_backtest(
-                df,
-                start,
-                end,
-                entry_filter
-            )
-
-            metrics = print_result(
-                period,
-                entry_filter,
-                result
-            )
-
-            all_results.append({
-                "period": period["number"],
-                "filter": entry_filter["name"],
-                "metrics": metrics
-            })
-
-    print_summary(all_results)
-
-    print("\n" + "=" * 70)
-    print("BACKTEST 12.0 ЗАВЕРШЁН")
+    print("\n" + "=" * 75)
+    print("BACKTEST 13.0 ЗАВЕРШЁН")
     print("BTC/USDT — ТОЛЬКО СИМУЛЯЦИЯ")
     print("РЕАЛЬНЫЕ ОРДЕРА НЕ ОТПРАВЛЯЮТСЯ")
-    print("=" * 70)
+    print("=" * 75)
 
 
 if __name__ == "__main__":
