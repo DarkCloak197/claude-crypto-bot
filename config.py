@@ -7,7 +7,6 @@ DATA_EXCHANGE = "okx"
 SYMBOLS = [
     "BTC/USDT",
     "ETH/USDT",
-    "GRAM/USDT"
 ]
 
 TIMEFRAME = "1d"
