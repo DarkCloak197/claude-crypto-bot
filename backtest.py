@@ -1,13 +1,11 @@
 
 import pandas as pd
 
-from data import get_all_market_data
-from indicators import add_indicators
-from strategy import generate_signal
+from data import get_historical_data
 
 
 # ============================================================
-# BACKTEST 13.2
+# BACKTEST 14.0 — ADX THRESHOLD COMPARISON
 # ============================================================
 
 INITIAL_BALANCE = 50.0
@@ -17,361 +15,403 @@ MIN_ORDER_VALUE = 5.0
 ATR_MULTIPLIER = 1.5
 REWARD_RISK = 2.0
 
-ADX_PERIOD = 14
-ADX_THRESHOLD = 25
+ADX_THRESHOLDS = [15, 20, 25, 30, 35]
 
-NUMBER_OF_PERIODS = 3
-
-COST_SCENARIOS = {
-    "NORMAL": {"fee": 0.001, "slippage": 0.0005},
-    "ELEVATED": {"fee": 0.0015, "slippage": 0.001},
-    "STRESS": {"fee": 0.002, "slippage": 0.0015},
+# Комиссия и проскальзывание указаны для одной стороны сделки.
+SCENARIOS = {
+    "NORMAL": {
+        "fee": 0.001,
+        "slippage": 0.0005,
+    },
+    "ELEVATED": {
+        "fee": 0.0015,
+        "slippage": 0.001,
+    },
+    "STRESS": {
+        "fee": 0.002,
+        "slippage": 0.002,
+    },
 }
 
-STRATEGIES = ["BASE", "ADX_25"]
 
+def get_dataframe():
+    """Получаем исторические данные и приводим их к DataFrame."""
 
-# ============================================================
-# EXTRACT MARKET DATA
-# ============================================================
+    raw_data = get_historical_data()
 
-def extract_market_data(raw):
-    """
-    Поддерживает:
-    - pandas DataFrame
-    - словарь с BTC/USDT
-    - словарь с OHLCV колонками
-    - список свечей CCXT
-    - вложенные словари data/candles/ohlcv
-    """
+    if isinstance(raw_data, dict):
+        if "BTC/USDT" in raw_data:
+            df = raw_data["BTC/USDT"]
+        elif len(raw_data) > 0:
+            df = next(iter(raw_data.values()))
+        else:
+            raise ValueError("Словарь с историческими данными пуст.")
+    else:
+        df = raw_data
 
-    if raw is None:
-        raise ValueError("Источник вернул пустые данные.")
-
-    if isinstance(raw, pd.DataFrame):
-        return raw.copy()
-
-    if isinstance(raw, dict):
-
-        print("Получен словарь. Ключи:", list(raw.keys()))
-
-        # Сначала ищем точный символ
-        if "BTC/USDT" in raw:
-            return extract_market_data(raw["BTC/USDT"])
-
-        # Возможные названия контейнера с данными
-        possible_keys = [
-            "data",
-            "candles",
-            "ohlcv",
-            "history",
-            "result",
-            "BTCUSDT",
-        ]
-
-        for key in possible_keys:
-            if key in raw:
-                try:
-                    return extract_market_data(raw[key])
-                except (ValueError, TypeError):
-                    pass
-
-        # Словарь может содержать OHLCV колонки
-        lowered = {
-            str(k).strip().lower(): v
-            for k, v in raw.items()
-        }
-
-        if all(
-            key in lowered
-            for key in ["open", "high", "low", "close"]
-        ):
-            return pd.DataFrame(lowered)
-
-        # Если словарь содержит один элемент,
-        # пробуем извлечь его значение
-        if len(raw) == 1:
-            return extract_market_data(
-                next(iter(raw.values()))
-            )
-
-        # Пробуем найти вложенные данные
-        for value in raw.values():
-            if isinstance(value, (dict, list, tuple, pd.DataFrame)):
-                try:
-                    return extract_market_data(value)
-                except (ValueError, TypeError):
-                    pass
-
-        raise ValueError(
-            "Не удалось извлечь BTC/USDT из словаря. "
-            f"Ключи: {list(raw.keys())}"
-        )
-
-    if isinstance(raw, (list, tuple)):
-
-        if len(raw) == 0:
-            raise ValueError("Список свечей пустой.")
-
-        # Одна свеча: [timestamp, open, high, low, close, volume]
-        if (
-            isinstance(raw[0], (list, tuple))
-            and len(raw[0]) >= 6
-        ):
-            return pd.DataFrame(
-                raw,
-                columns=[
-                    "timestamp",
-                    "open",
-                    "high",
-                    "low",
-                    "close",
-                    "volume",
-                ] + [
-                    f"extra_{i}"
-                    for i in range(len(raw[0]) - 6)
-                ],
-            )
-
-        raise ValueError(
-            "Список имеет неизвестную структуру. "
-            f"Первый элемент: {str(raw[0])[:200]}"
-        )
-
-    raise TypeError(
-        f"Неподдерживаемый тип данных: {type(raw)}"
-    )
-
-
-# ============================================================
-# NORMALIZE OHLCV
-# ============================================================
-
-def normalize_market_data(raw):
-    df = extract_market_data(raw)
+    if not isinstance(df, pd.DataFrame):
+        raise TypeError("Исторические данные должны быть DataFrame.")
 
     df = df.copy()
 
-    df.columns = [
-        str(col).strip().lower()
-        for col in df.columns
-    ]
-
-    aliases = {
-        "date": "timestamp",
-        "datetime": "timestamp",
-        "time": "timestamp",
-        "vol": "volume",
-    }
-
-    df = df.rename(columns=aliases)
-
-    # Если DataFrame имеет стандартные числовые
-    # названия колонок от CCXT
-    if "timestamp" not in df.columns:
-        if all(col in df.columns for col in ["0", "1", "2", "3", "4", "5"]):
-            df = df.rename(columns={
-                "0": "timestamp",
-                "1": "open",
-                "2": "high",
-                "3": "low",
-                "4": "close",
-                "5": "volume",
-            })
-
-    # Если timestamp хранится в индексе
-    if "timestamp" not in df.columns:
-        df = df.reset_index()
-        df.columns = [
-            str(col).strip().lower()
-            for col in df.columns
-        ]
-        df = df.rename(columns=aliases)
-
-    # Поддержка стандартных безымянных колонок
-    if not all(
-        col in df.columns
-        for col in ["timestamp", "open", "high", "low", "close"]
-    ):
-        if len(df.columns) >= 6:
-            df = df.iloc[:, :6].copy()
-            df.columns = [
-                "timestamp",
-                "open",
-                "high",
-                "low",
-                "close",
-                "volume",
-            ]
-
-    required = [
-        "timestamp",
-        "open",
-        "high",
-        "low",
-        "close",
-    ]
-
-    missing = [
-        col for col in required
-        if col not in df.columns
-    ]
+    required = ["open", "high", "low", "close"]
+    missing = [column for column in required if column not in df.columns]
 
     if missing:
         raise ValueError(
-            f"Нет колонок {missing}. "
-            f"Получены: {list(df.columns)}"
+            f"В данных отсутствуют необходимые столбцы: {missing}"
         )
 
-    if "volume" not in df.columns:
-        df["volume"] = 0.0
+    for column in required + (["volume"] if "volume" in df.columns else []):
+        df[column] = pd.to_numeric(df[column], errors="coerce")
 
-    for col in ["open", "high", "low", "close", "volume"]:
-        df[col] = pd.to_numeric(
-            df[col],
-            errors="coerce",
-        )
-
-    df = df.dropna(
-        subset=["open", "high", "low", "close"]
+    df = df.dropna(subset=required)
+    df = df.sort_values("timestamp") if "timestamp" in df.columns else df
+    df = df.drop_duplicates(
+        subset=["timestamp"] if "timestamp" in df.columns else None
     )
-
-    # Timestamp: миллисекунды, секунды или дата
-    if pd.api.types.is_numeric_dtype(df["timestamp"]):
-        median_timestamp = df["timestamp"].median()
-
-        if median_timestamp > 1e14:
-            unit = "us"
-        elif median_timestamp > 1e11:
-            unit = "ms"
-        else:
-            unit = "s"
-
-        df["timestamp"] = pd.to_datetime(
-            df["timestamp"],
-            unit=unit,
-            utc=True,
-            errors="coerce",
-        )
-    else:
-        df["timestamp"] = pd.to_datetime(
-            df["timestamp"],
-            utc=True,
-            errors="coerce",
-        )
-
-    df = df.dropna(subset=["timestamp"])
-    df = df.sort_values("timestamp")
-    df = df.drop_duplicates(subset=["timestamp"])
     df = df.reset_index(drop=True)
 
-    print("\nФОРМАТ ДАННЫХ:")
-    print("Колонки:", list(df.columns))
-    print("Количество свечей:", len(df))
-    print("Первая свеча:", df.iloc[0]["timestamp"])
-    print("Последняя свеча:", df.iloc[-1]["timestamp"])
+    # Последняя дневная свеча может быть незакрытой.
+    if "timestamp" in df.columns and len(df) > 1:
+        now_ms = pd.Timestamp.now(tz="UTC").timestamp() * 1000
+        last_timestamp = float(df.iloc[-1]["timestamp"])
+
+        if now_ms - last_timestamp < 24 * 60 * 60 * 1000:
+            df = df.iloc[:-1].reset_index(drop=True)
+
+    if len(df) < 100:
+        raise ValueError(
+            f"Недостаточно закрытых свечей для теста: {len(df)}"
+        )
 
     return df
 
 
-# ============================================================
-# ADX
-# ============================================================
+def add_indicators(df):
+    """Рассчитываем индикаторы."""
 
-def add_adx(df, period=14):
     df = df.copy()
 
+    close = df["close"]
     high = df["high"]
     low = df["low"]
-    close = df["close"]
 
+    df["EMA20"] = close.ewm(span=20, adjust=False).mean()
+    df["EMA50"] = close.ewm(span=50, adjust=False).mean()
+
+    delta = close.diff()
+
+    gain = delta.clip(lower=0)
+    loss = -delta.clip(upper=0)
+
+    avg_gain = gain.ewm(
+        alpha=1 / 14,
+        adjust=False,
+        min_periods=14
+    ).mean()
+
+    avg_loss = loss.ewm(
+        alpha=1 / 14,
+        adjust=False,
+        min_periods=14
+    ).mean()
+
+    rs = avg_gain / avg_loss.replace(0, float("nan"))
+    df["RSI"] = 100 - (100 / (1 + rs))
+
+    ema12 = close.ewm(span=12, adjust=False).mean()
+    ema26 = close.ewm(span=26, adjust=False).mean()
+
+    df["MACD"] = ema12 - ema26
+    df["MACD_SIGNAL"] = df["MACD"].ewm(
+        span=9,
+        adjust=False
+    ).mean()
+
+    previous_close = close.shift(1)
+
+    tr1 = high - low
+    tr2 = (high - previous_close).abs()
+    tr3 = (low - previous_close).abs()
+
+    true_range = pd.concat(
+        [tr1, tr2, tr3],
+        axis=1
+    ).max(axis=1)
+
+    df["ATR"] = true_range.ewm(
+        alpha=1 / 14,
+        adjust=False,
+        min_periods=14
+    ).mean()
+
+    # ADX по методу сглаживания Уайлдера.
     up_move = high.diff()
     down_move = -low.diff()
 
     plus_dm = pd.Series(0.0, index=df.index)
     minus_dm = pd.Series(0.0, index=df.index)
 
-    plus_condition = (
-        (up_move > down_move) &
-        (up_move > 0)
+    plus_dm[(up_move > down_move) & (up_move > 0)] = (
+        up_move[(up_move > down_move) & (up_move > 0)]
     )
 
-    minus_condition = (
-        (down_move > up_move) &
-        (down_move > 0)
+    minus_dm[(down_move > up_move) & (down_move > 0)] = (
+        down_move[(down_move > up_move) & (down_move > 0)]
     )
 
-    plus_dm.loc[plus_condition] = up_move.loc[plus_condition]
-    minus_dm.loc[minus_condition] = down_move.loc[minus_condition]
-
-    previous_close = close.shift(1)
-
-    tr = pd.concat(
-        [
-            high - low,
-            (high - previous_close).abs(),
-            (low - previous_close).abs(),
-        ],
-        axis=1,
-    ).max(axis=1)
-
-    smoothed_tr = tr.ewm(
-        alpha=1 / period,
+    atr_for_adx = true_range.ewm(
+        alpha=1 / 14,
         adjust=False,
-        min_periods=period,
+        min_periods=14
     ).mean()
 
-    smoothed_plus = plus_dm.ewm(
-        alpha=1 / period,
+    smooth_plus = plus_dm.ewm(
+        alpha=1 / 14,
         adjust=False,
-        min_periods=period,
+        min_periods=14
     ).mean()
 
-    smoothed_minus = minus_dm.ewm(
-        alpha=1 / period,
+    smooth_minus = minus_dm.ewm(
+        alpha=1 / 14,
         adjust=False,
-        min_periods=period,
+        min_periods=14
     ).mean()
 
-    plus_di = 100 * smoothed_plus / smoothed_tr
-    minus_di = 100 * smoothed_minus / smoothed_tr
+    plus_di = 100 * smooth_plus / atr_for_adx.replace(0, float("nan"))
+    minus_di = 100 * smooth_minus / atr_for_adx.replace(0, float("nan"))
 
-    denominator = (
-        plus_di + minus_di
-    ).replace(0, float("nan"))
+    denominator = (plus_di + minus_di).replace(0, float("nan"))
 
-    dx = (
-        100 *
-        (plus_di - minus_di).abs() /
-        denominator
-    )
+    dx = 100 * (plus_di - minus_di).abs() / denominator
 
     df["ADX"] = dx.ewm(
-        alpha=1 / period,
+        alpha=1 / 14,
         adjust=False,
-        min_periods=period,
+        min_periods=14
     ).mean()
 
     return df
 
 
-# ============================================================
-# METRICS
-# ============================================================
+def calculate_signal(row, adx_threshold):
+    """Сигнал только по уже закрытой свече."""
 
-def calculate_metrics(
-    initial_balance,
-    final_balance,
-    trades,
-    equity_curve,
-):
-    profits = [
-        trade["net_profit"]
-        for trade in trades
+    values = [
+        row["EMA20"],
+        row["EMA50"],
+        row["RSI"],
+        row["MACD"],
+        row["MACD_SIGNAL"],
+        row["ATR"],
+        row["ADX"],
     ]
 
-    wins = [p for p in profits if p > 0]
-    losses = [p for p in profits if p <= 0]
+    if any(pd.isna(value) for value in values):
+        return False
+
+    if row["EMA20"] <= row["EMA50"]:
+        return False
+
+    if not (50 <= row["RSI"] <= 70):
+        return False
+
+    if row["MACD"] <= row["MACD_SIGNAL"]:
+        return False
+
+    if adx_threshold is not None:
+        if row["ADX"] < adx_threshold:
+            return False
+
+    return True
+
+
+def run_backtest(df, adx_threshold, fee, slippage):
+    """Один прогон симуляции."""
+
+    balance = INITIAL_BALANCE
+    peak_balance = INITIAL_BALANCE
+    max_drawdown = 0.0
+
+    trades = []
+    position = None
+    filtered_signals = 0
+
+    start_balance = balance
+
+    for i in range(60, len(df)):
+        previous = df.iloc[i - 1]
+        candle = df.iloc[i]
+
+        # Сначала проверяем открытую позицию.
+        if position is not None:
+            stop_hit = candle["low"] <= position["stop"]
+            target_hit = candle["high"] >= position["target"]
+
+            exit_price = None
+            exit_reason = None
+
+            # Если стоп и цель задеты одной свечой,
+            # считаем, что первым сработал стоп.
+            if stop_hit:
+                exit_price = position["stop"]
+                exit_reason = "STOP"
+            elif target_hit:
+                exit_price = position["target"]
+                exit_reason = "TARGET"
+
+            if exit_price is not None:
+                actual_exit = exit_price * (1 - slippage)
+
+                exit_fee = (
+                    position["quantity"] * actual_exit * fee
+                )
+
+                gross_result = (
+                    position["quantity"]
+                    * (actual_exit - position["entry"])
+                )
+
+                net_result = (
+                    gross_result
+                    - position["entry_fee"]
+                    - exit_fee
+                )
+
+                balance += (
+                    position["quantity"] * actual_exit
+                    - exit_fee
+                )
+
+                # В балансе ранее уже была вычтена сумма покупки.
+                # Возвращаем стоимость продажи и учитываем результат.
+                balance = position["cash_before"] + net_result
+
+                trades.append({
+                    "result": net_result,
+                    "reason": exit_reason,
+                })
+
+                position = None
+
+                peak_balance = max(peak_balance, balance)
+
+                if peak_balance > 0:
+                    drawdown = (
+                        (peak_balance - balance) / peak_balance
+                    ) * 100
+
+                    max_drawdown = max(max_drawdown, drawdown)
+
+        # Если позиция закрылась, на этой же свече новую не открываем.
+        if position is not None:
+            continue
+
+        # Сигнал формируется по предыдущей закрытой свече.
+        if not calculate_signal(previous, adx_threshold):
+            if (
+                adx_threshold is not None
+                and pd.notna(previous["ADX"])
+                and previous["ADX"] < adx_threshold
+                and previous["EMA20"] > previous["EMA50"]
+                and 50 <= previous["RSI"] <= 70
+                and previous["MACD"] > previous["MACD_SIGNAL"]
+            ):
+                filtered_signals += 1
+
+            continue
+
+        entry_price = float(candle["open"]) * (1 + slippage)
+
+        atr = float(previous["ATR"])
+
+        if atr <= 0 or entry_price <= 0:
+            continue
+
+        stop_distance = atr * ATR_MULTIPLIER
+        stop_price = entry_price - stop_distance
+
+        if stop_price <= 0:
+            continue
+
+        target_price = (
+            entry_price + stop_distance * REWARD_RISK
+        )
+
+        risk_amount = balance * RISK_PER_TRADE
+
+        # Учитываем комиссию при расчёте размера позиции.
+        risk_per_unit = (
+            stop_distance
+            + entry_price * fee
+            + stop_price * fee
+            + entry_price * slippage
+            + stop_price * slippage
+        )
+
+        if risk_per_unit <= 0:
+            continue
+
+        quantity = risk_amount / risk_per_unit
+
+        # Спотовая торговля: нельзя потратить больше баланса.
+        max_quantity = balance / (
+            entry_price * (1 + fee)
+        )
+
+        quantity = min(quantity, max_quantity)
+
+        order_value = quantity * entry_price
+
+        if order_value < MIN_ORDER_VALUE:
+            continue
+
+        entry_fee = order_value * fee
+        total_cost = order_value + entry_fee
+
+        if total_cost > balance:
+            continue
+
+        cash_before = balance
+        balance -= total_cost
+
+        position = {
+            "entry": entry_price,
+            "quantity": quantity,
+            "stop": stop_price,
+            "target": target_price,
+            "entry_fee": entry_fee,
+            "cash_before": cash_before,
+        }
+
+    # Закрываем оставшуюся позицию по последней доступной цене.
+    if position is not None:
+        last_close = float(df.iloc[-1]["close"])
+        actual_exit = last_close * (1 - slippage)
+
+        exit_fee = position["quantity"] * actual_exit * fee
+
+        gross_result = (
+            position["quantity"]
+            * (actual_exit - position["entry"])
+        )
+
+        net_result = (
+            gross_result
+            - position["entry_fee"]
+            - exit_fee
+        )
+
+        balance = position["cash_before"] + net_result
+
+        trades.append({
+            "result": net_result,
+            "reason": "END",
+        })
+
+    wins = [t["result"] for t in trades if t["result"] > 0]
+    losses = [t["result"] for t in trades if t["result"] < 0]
 
     gross_profit = sum(wins)
     gross_loss = abs(sum(losses))
@@ -383,483 +423,181 @@ def calculate_metrics(
     else:
         profit_factor = 0.0
 
-    peak = initial_balance
-    max_drawdown = 0.0
+    total_trades = len(trades)
+    win_rate = (
+        len(wins) / total_trades * 100
+        if total_trades else 0.0
+    )
 
-    for equity in equity_curve:
-        peak = max(peak, equity)
-
-        if peak > 0:
-            drawdown = (
-                (peak - equity) / peak
-            ) * 100
-
-            max_drawdown = max(
-                max_drawdown,
-                drawdown,
-            )
-
-    net_profit = final_balance - initial_balance
+    profit = balance - start_balance
+    profit_percent = profit / start_balance * 100
 
     return {
-        "final_balance": final_balance,
-        "net_profit": net_profit,
-        "return_percent": (
-            net_profit / initial_balance
-        ) * 100,
-        "trades": len(trades),
+        "balance": balance,
+        "profit": profit,
+        "profit_percent": profit_percent,
+        "trades": total_trades,
         "wins": len(wins),
         "losses": len(losses),
+        "win_rate": win_rate,
         "profit_factor": profit_factor,
         "drawdown": max_drawdown,
+        "filtered": filtered_signals,
     }
 
 
-# ============================================================
-# BACKTEST ENGINE
-# ============================================================
-
-def run_backtest(
-    df,
-    strategy_name,
-    fee_rate,
-    slippage,
-):
-    balance = INITIAL_BALANCE
-    position = None
-
-    trades = []
-    equity_curve = [balance]
-
-    filtered_signals = 0
-    skipped_min_order = 0
-    skipped_balance = 0
-
-    for i in range(1, len(df)):
-        candle = df.iloc[i]
-        previous = df.iloc[i - 1]
-
-        signal = generate_signal(df.iloc[:i])
-
-        # ----------------------------------------------------
-        # EXIT
-        # ----------------------------------------------------
-
-        if position is not None:
-            exit_price = None
-            exit_reason = None
-
-            # Если стоп и цель задеты одной свечой,
-            # считаем, что первым сработал стоп.
-            if candle["low"] <= position["stop"]:
-                exit_price = min(
-                    position["stop"],
-                    candle["open"],
-                )
-                exit_reason = "STOP"
-
-            elif candle["high"] >= position["target"]:
-                exit_price = position["target"]
-                exit_reason = "TAKE_PROFIT"
-
-            if exit_price is not None:
-                executed_exit = (
-                    exit_price * (1 - slippage)
-                )
-
-                gross_exit = (
-                    executed_exit *
-                    position["quantity"]
-                )
-
-                exit_fee = gross_exit * fee_rate
-                net_received = gross_exit - exit_fee
-
-                net_profit = (
-                    net_received -
-                    position["entry_cost"]
-                )
-
-                balance += net_received
-
-                trades.append({
-                    "entry_date": position["entry_date"],
-                    "exit_date": candle["timestamp"],
-                    "entry_price": position["entry_price"],
-                    "exit_price": executed_exit,
-                    "quantity": position["quantity"],
-                    "stop": position["stop"],
-                    "target": position["target"],
-                    "exit_reason": exit_reason,
-                    "net_profit": net_profit,
-                    "balance_after": balance,
-                })
-
-                position = None
-
-        # ----------------------------------------------------
-        # ENTRY
-        # ----------------------------------------------------
-
-        if position is None and signal == "BUY":
-
-            if strategy_name == "ADX_25":
-                adx_value = previous["ADX"]
-
-                if (
-                    pd.isna(adx_value) or
-                    adx_value < ADX_THRESHOLD
-                ):
-                    filtered_signals += 1
-                    equity_curve.append(balance)
-                    continue
-
-            atr = previous["ATR"]
-
-            if pd.isna(atr) or atr <= 0:
-                equity_curve.append(balance)
-                continue
-
-            entry_price = candle["open"]
-            stop_distance = atr * ATR_MULTIPLIER
-
-            stop_price = entry_price - stop_distance
-
-            if stop_price <= 0:
-                equity_curve.append(balance)
-                continue
-
-            target_price = (
-                entry_price +
-                stop_distance * REWARD_RISK
-            )
-
-            executed_entry = (
-                entry_price * (1 + slippage)
-            )
-
-            risk_amount = balance * RISK_PER_TRADE
-
-            risk_per_unit = (
-                executed_entry
-                - stop_price * (1 - slippage)
-                + executed_entry * fee_rate
-                + stop_price * (1 - slippage) * fee_rate
-            )
-
-            if risk_per_unit <= 0:
-                equity_curve.append(balance)
-                continue
-
-            quantity = risk_amount / risk_per_unit
-
-            entry_value = executed_entry * quantity
-            entry_fee = entry_value * fee_rate
-
-            total_entry_cost = entry_value + entry_fee
-
-            if entry_value < MIN_ORDER_VALUE:
-                skipped_min_order += 1
-                equity_curve.append(balance)
-                continue
-
-            if total_entry_cost > balance:
-                skipped_balance += 1
-                equity_curve.append(balance)
-                continue
-
-            balance -= total_entry_cost
-
-            position = {
-                "entry_date": candle["timestamp"],
-                "entry_price": executed_entry,
-                "quantity": quantity,
-                "stop": stop_price,
-                "target": target_price,
-                "entry_cost": total_entry_cost,
-            }
-
-        # Оценка капитала с учётом открытой позиции
-        if position is not None:
-            unrealized = (
-                position["quantity"] *
-                candle["close"]
-            )
-
-            equity_curve.append(
-                balance + unrealized
-            )
-        else:
-            equity_curve.append(balance)
-
-    # --------------------------------------------------------
-    # CLOSE OPEN POSITION AT PERIOD END
-    # --------------------------------------------------------
-
-    if position is not None:
-        last_candle = df.iloc[-1]
-
-        executed_exit = (
-            last_candle["close"] * (1 - slippage)
-        )
-
-        gross_exit = (
-            executed_exit *
-            position["quantity"]
-        )
-
-        exit_fee = gross_exit * fee_rate
-        net_received = gross_exit - exit_fee
-
-        net_profit = (
-            net_received -
-            position["entry_cost"]
-        )
-
-        balance += net_received
-
-        trades.append({
-            "entry_date": position["entry_date"],
-            "exit_date": last_candle["timestamp"],
-            "entry_price": position["entry_price"],
-            "exit_price": executed_exit,
-            "quantity": position["quantity"],
-            "stop": position["stop"],
-            "target": position["target"],
-            "exit_reason": "PERIOD_END",
-            "net_profit": net_profit,
-            "balance_after": balance,
-        })
-
-        equity_curve.append(balance)
-
-    metrics = calculate_metrics(
-        INITIAL_BALANCE,
-        balance,
-        trades,
-        equity_curve,
-    )
-
-    metrics["filtered_signals"] = filtered_signals
-    metrics["skipped_min_order"] = skipped_min_order
-    metrics["skipped_balance"] = skipped_balance
-    metrics["trade_list"] = trades
-
-    return metrics
-
-
-# ============================================================
-# OUTPUT
-# ============================================================
-
-def print_trade_journal(trades):
-    print("\nЖУРНАЛ СДЕЛОК")
-    print("-" * 110)
-
-    if not trades:
-        print("Сделок нет.")
-        return
-
-    for number, trade in enumerate(trades, 1):
-        print(
-            f"{number:02d} | "
-            f"{trade['entry_date']} -> "
-            f"{trade['exit_date']} | "
-            f"Вход: {trade['entry_price']:.2f} | "
-            f"Выход: {trade['exit_price']:.2f} | "
-            f"{trade['exit_reason']} | "
-            f"{trade['net_profit']:+.4f} USDT"
-        )
-
-
-def print_metrics(period, strategy, scenario, metrics):
-    print("\n" + "=" * 75)
-    print(
-        f"ПЕРИОД {period} | "
-        f"{strategy} | {scenario}"
-    )
-    print("=" * 75)
-
-    print(
-        f"Баланс: {metrics['final_balance']:.4f} USDT"
-    )
-
-    print(
-        f"Прибыль: {metrics['net_profit']:+.4f} USDT"
-    )
-
-    print(
-        f"Доходность: {metrics['return_percent']:+.2f}%"
-    )
-
-    print(f"Сделок: {metrics['trades']}")
-    print(f"Прибыльных: {metrics['wins']}")
-    print(f"Убыточных: {metrics['losses']}")
-
-    print(
-        f"Profit Factor: {metrics['profit_factor']:.2f}"
-    )
-
-    print(
-        f"Просадка: {metrics['drawdown']:.2f}%"
-    )
-
-    print(
-        f"Отсеяно ADX: {metrics['filtered_signals']}"
-    )
-
-    print(
-        f"Пропущено: минимальный ордер = "
-        f"{metrics['skipped_min_order']}"
-    )
-
-    print(
-        f"Пропущено: недостаток баланса = "
-        f"{metrics['skipped_balance']}"
-    )
-
-    print_trade_journal(metrics["trade_list"])
-
-
-# ============================================================
-# MAIN
-# ============================================================
-
 def main():
-    print("=" * 75)
-    print("CLAUDE CRYPTO BOT — BACKTEST 13.2")
-    print("BTC/USDT — COST ROBUSTNESS TEST")
-    print("=" * 75)
+    print("=" * 65)
+    print("CRYPTO BOT — BACKTEST 14.0")
+    print("ADX THRESHOLD COMPARISON")
+    print("=" * 65)
 
-    print(f"Баланс: {INITIAL_BALANCE:.2f} USDT")
-    print(f"Риск: {RISK_PER_TRADE * 100:.2f}%")
-    print(f"ATR множитель: {ATR_MULTIPLIER}")
-    print(f"Reward/Risk: {REWARD_RISK}")
-    print(f"ADX фильтр: {ADX_THRESHOLD}")
-
-    print("\nЗагрузка истории BTC/USDT...")
-
-    raw_data = get_all_market_data()
-
-    if raw_data is None:
-        raise ValueError("Источник не вернул данные.")
-
-    df = normalize_market_data(raw_data)
-
-    if len(df) < 200:
-        raise ValueError(
-            f"Недостаточно свечей: {len(df)}"
-        )
-
-    print("\nРасчёт индикаторов...")
-
+    df = get_dataframe()
     df = add_indicators(df)
 
-    if "ATR" not in df.columns:
-        raise ValueError(
-            "indicators.py не создал колонку ATR. "
-            f"Колонки: {list(df.columns)}"
-        )
+    print(f"\nЗагружено закрытых свечей: {len(df)}")
 
-    df = add_adx(df, ADX_PERIOD)
+    if "timestamp" in df.columns:
+        first_date = pd.to_datetime(
+            df.iloc[0]["timestamp"],
+            unit="ms",
+            utc=True
+        ).strftime("%Y-%m-%d")
 
-    # Исключаем последнюю потенциально незакрытую свечу
-    df = df.iloc[:-1].copy()
-    df = df.reset_index(drop=True)
+        last_date = pd.to_datetime(
+            df.iloc[-1]["timestamp"],
+            unit="ms",
+            utc=True
+        ).strftime("%Y-%m-%d")
 
-    if len(df) < 200:
-        raise ValueError(
-            "Недостаточно закрытых свечей."
-        )
+        print(f"Период данных: {first_date} — {last_date}")
 
-    print(f"\nЗакрытых свечей: {len(df)}")
-    print(
-        f"Последнее значение ADX: "
-        f"{df['ADX'].iloc[-1]:.2f}"
-    )
+    print(f"Последний ADX: {df.iloc[-1]['ADX']:.2f}")
 
-    period_size = len(df) // NUMBER_OF_PERIODS
+    # Три последовательных периода.
+    chunk_size = len(df) // 3
+
+    periods = [
+        df.iloc[:chunk_size].reset_index(drop=True),
+        df.iloc[chunk_size:chunk_size * 2].reset_index(drop=True),
+        df.iloc[chunk_size * 2:].reset_index(drop=True),
+    ]
 
     results = []
 
-    for period in range(NUMBER_OF_PERIODS):
+    for period_number, period_df in enumerate(periods, start=1):
+        if len(period_df) < 100:
+            print(f"\nПериод {period_number}: недостаточно данных.")
+            continue
 
-        start = period * period_size
+        if "timestamp" in period_df.columns:
+            period_start = pd.to_datetime(
+                period_df.iloc[0]["timestamp"],
+                unit="ms",
+                utc=True
+            ).strftime("%Y-%m-%d")
 
-        if period == NUMBER_OF_PERIODS - 1:
-            end = len(df)
+            period_end = pd.to_datetime(
+                period_df.iloc[-1]["timestamp"],
+                unit="ms",
+                utc=True
+            ).strftime("%Y-%m-%d")
         else:
-            end = (period + 1) * period_size
+            period_start = "неизвестно"
+            period_end = "неизвестно"
 
-        period_df = df.iloc[start:end].copy()
-        period_df = period_df.reset_index(drop=True)
+        print("\n" + "=" * 65)
+        print(f"ПЕРИОД {period_number}: {period_start} — {period_end}")
+        print("=" * 65)
 
-        print("\n" + "#" * 75)
-        print(f"ИСТОРИЧЕСКИЙ ПЕРИОД {period + 1}")
-        print("#" * 75)
+        for threshold in [None] + ADX_THRESHOLDS:
+            strategy_name = (
+                "BASE" if threshold is None
+                else f"ADX_{threshold}"
+            )
 
-        print(
-            f"Начало: {period_df.iloc[0]['timestamp']}"
-        )
-
-        print(
-            f"Конец: {period_df.iloc[-1]['timestamp']}"
-        )
-
-        for scenario_name, costs in COST_SCENARIOS.items():
-
-            for strategy_name in STRATEGIES:
-
-                metrics = run_backtest(
-                    df=period_df,
-                    strategy_name=strategy_name,
-                    fee_rate=costs["fee"],
-                    slippage=costs["slippage"],
+            for scenario_name, costs in SCENARIOS.items():
+                result = run_backtest(
+                    period_df,
+                    threshold,
+                    costs["fee"],
+                    costs["slippage"],
                 )
 
-                print_metrics(
-                    period + 1,
-                    strategy_name,
-                    scenario_name,
-                    metrics,
-                )
-
-                results.append({
-                    "period": period + 1,
+                row = {
+                    "period": period_number,
                     "strategy": strategy_name,
                     "scenario": scenario_name,
-                    "balance": metrics["final_balance"],
-                    "profit": metrics["net_profit"],
-                    "return": metrics["return_percent"],
-                    "trades": metrics["trades"],
-                    "profit_factor": metrics["profit_factor"],
-                    "drawdown": metrics["drawdown"],
-                })
+                    **result,
+                }
 
-    print("\n" + "=" * 115)
-    print("СВОДНАЯ ТАБЛИЦА BACKTEST 13.2")
-    print("=" * 115)
+                results.append(row)
+
+                pf_text = (
+                    "∞" if result["profit_factor"] == float("inf")
+                    else f"{result['profit_factor']:.2f}"
+                )
+
+                print(
+                    f"{strategy_name:8} | "
+                    f"{scenario_name:8} | "
+                    f"Баланс: {result['balance']:7.2f} | "
+                    f"Прибыль: {result['profit_percent']:+7.2f}% | "
+                    f"Сделок: {result['trades']:3} | "
+                    f"Побед: {result['wins']:3} | "
+                    f"Поражений: {result['losses']:3} | "
+                    f"Win: {result['win_rate']:5.1f}% | "
+                    f"PF: {pf_text:>5} | "
+                    f"DD: {result['drawdown']:5.2f}% | "
+                    f"ADX отсеял: {result['filtered']}"
+                )
+
+    print("\n" + "=" * 65)
+    print("ИТОГОВАЯ СВОДКА")
+    print("=" * 65)
+
+    if not results:
+        print("Нет результатов для отображения.")
+        return
 
     summary = pd.DataFrame(results)
 
-    print(
-        summary.to_string(
-            index=False,
-            formatters={
-                "balance": "{:.2f}".format,
-                "profit": "{:+.2f}".format,
-                "return": "{:+.2f}%".format,
-                "profit_factor": "{:.2f}".format,
-                "drawdown": "{:.2f}%".format,
-            },
-        )
-    )
+    for scenario_name in SCENARIOS:
+        print(f"\nСЦЕНАРИЙ: {scenario_name}")
+        print("-" * 65)
 
-    print("\n" + "=" * 75)
-    print("BACKTEST 13.2 ЗАВЕРШЁН")
-    print("BTC/USDT — ТОЛЬКО СИМУЛЯЦИЯ")
-    print("РЕАЛЬНЫЕ ОРДЕРА НЕ ОТПРАВЛЯЮТСЯ")
-    print("=" * 75)
+        scenario_df = summary[
+            summary["scenario"] == scenario_name
+        ]
+
+        for strategy_name in (
+            ["BASE"] + [f"ADX_{x}" for x in ADX_THRESHOLDS]
+        ):
+            strategy_df = scenario_df[
+                scenario_df["strategy"] == strategy_name
+            ]
+
+            if strategy_df.empty:
+                continue
+
+            total_profit = strategy_df["profit"].sum()
+            average_return = strategy_df["profit_percent"].mean()
+            total_trades = strategy_df["trades"].sum()
+            average_dd = strategy_df["drawdown"].mean()
+
+            print(
+                f"{strategy_name:8} | "
+                f"Сумма прибыли: {total_profit:+7.2f} USDT | "
+                f"Средняя доходность периода: {average_return:+6.2f}% | "
+                f"Всего сделок: {total_trades:3} | "
+                f"Средняя DD: {average_dd:5.2f}%"
+            )
+
+    print("\n" + "=" * 65)
+    print("ТЕСТ ЗАВЕРШЁН")
+    print("Это историческая симуляция, не реальные сделки.")
+    print("Данные: OKX. Торговля на Bybit не выполнялась.")
+    print("=" * 65)
 
 
 if __name__ == "__main__":
