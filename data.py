@@ -1,11 +1,11 @@
 import ccxt
 import pandas as pd
 
-from config import EXCHANGE, SYMBOLS, TIMEFRAME
+from config import DATA_EXCHANGE, SYMBOLS, TIMEFRAME
 
 
 def get_exchange():
-    exchange_class = getattr(ccxt, EXCHANGE)
+    exchange_class = getattr(ccxt, DATA_EXCHANGE)
     return exchange_class({
         "enableRateLimit": True
     })
