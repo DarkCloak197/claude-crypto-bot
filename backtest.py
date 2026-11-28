@@ -6,13 +6,14 @@ import pandas as pd
 from data import get_all_market_data
 
 # ============================================================
-# BACKTEST 14.2 — ДОСТОВЕРНОСТЬ ИСТОРИЧЕСКОГО ТЕСТА
-# Стратегия и параметры те же, что в 14.1.
-# Исправлены: просадка по equity, свеча входа, гэпы стопа,
-# последняя позиция, ADX (Уайлдер), вход в свечу выхода.
+# BACKTEST 14.3 — ИСПОЛНЕНИЕ, РИСК, РАСХОДЫ, БУХГАЛТЕРИЯ
+# Стратегия, индикаторы и торговые параметры — как в 14.2.
+# Исправлены: расчёт риска, раздельное проскальзывание,
+# equity с расходами на закрытие, гэпы стопа и цели,
+# проверка минимального ордера и баланса, бухгалтерские проверки.
 # ============================================================
 
-VERSION = "14.2"
+VERSION = "14.3"
 
 # ---------- Параметры стратегии (НЕ менялись) ----------
 INITIAL_BALANCE = 50.0
@@ -24,27 +25,33 @@ REWARD_RISK = 2.0
 
 ADX_THRESHOLDS = [15, 20, 25, 30, 35]
 
+# Значения расходов те же, что в 14.2. Проскальзывание теперь
+# задано отдельно для входа и для выхода.
 SCENARIOS = {
     "NORMAL": {
         "fee": 0.001,
-        "slippage": 0.0005,
+        "entry_slippage": 0.0005,
+        "exit_slippage": 0.0005,
     },
     "ELEVATED": {
         "fee": 0.0015,
-        "slippage": 0.001,
+        "entry_slippage": 0.001,
+        "exit_slippage": 0.001,
     },
     "STRESS": {
         "fee": 0.002,
-        "slippage": 0.002,
+        "entry_slippage": 0.002,
+        "exit_slippage": 0.002,
     },
 }
 
-# ---------- Настройки теста 14.2 ----------
-TEST_YEARS = 3          # длина непрерывного теста
-MIN_START_INDEX = 60    # прогрев индикаторов (как в 14.1)
+# ---------- Настройки теста ----------
+TEST_YEARS = 3
+MIN_START_INDEX = 60
 ADX_PERIOD = 14
-RUN_SELF_TESTS = True   # автопроверки перед основным тестом
+RUN_SELF_TESTS = True
 OUTPUT_DIR = "backtest_output"
+TOLERANCE = 1e-7
 
 
 # ============================================================
@@ -113,7 +120,6 @@ def get_dataframe():
             f"Недостаточно закрытых свечей: {len(df)}"
         )
 
-    # Проверка пропусков в датах (дыры в данных искажают тест).
     day_gaps = df["timestamp"].diff().dropna()
     holes = int((day_gaps > pd.Timedelta(days=1)).sum())
 
@@ -150,12 +156,10 @@ def calculate_adx(high, low, close, period=ADX_PERIOD):
     c = close.to_numpy(dtype=float)
     n = len(h)
 
-    nan_array = lambda: np.full(n, np.nan)
-
-    plus_di = nan_array()
-    minus_di = nan_array()
-    dx = nan_array()
-    adx = nan_array()
+    plus_di = np.full(n, np.nan)
+    minus_di = np.full(n, np.nan)
+    dx = np.full(n, np.nan)
+    adx = np.full(n, np.nan)
 
     if n < 2 * period + 1:
         return pd.DataFrame(
@@ -238,7 +242,7 @@ def add_indicators(df):
     high = df["high"]
     low = df["low"]
 
-    # --- EMA, RSI, MACD, ATR: без изменений относительно 14.1 ---
+    # --- EMA, RSI, MACD, ATR: без изменений ---
 
     df["EMA20"] = close.ewm(
         span=20,
@@ -305,7 +309,7 @@ def add_indicators(df):
         min_periods=14
     ).mean()
 
-    # --- ADX: исправлен (настоящее сглаживание Уайлдера) ---
+    # --- ADX (Уайлдер) ---
     adx_frame = calculate_adx(high, low, close, ADX_PERIOD)
 
     for column in ["PLUS_DI", "MINUS_DI", "DX", "ADX"]:
@@ -363,21 +367,53 @@ def blocked_only_by_adx(row, adx_threshold):
 # ДВИЖОК ТЕСТА
 # ============================================================
 
+def liquidation_value(quantity, price, fee, exit_slippage):
+    """
+    Сколько USDT мы получили бы, продав позицию по `price`
+    прямо сейчас: с проскальзыванием выхода и комиссией.
+    """
+
+    return quantity * price * (1 - exit_slippage) * (1 - fee)
+
+
+def current_equity(cash, position, price, fee, exit_slippage):
+    """
+    Equity = свободные деньги + стоимость открытой позиции
+    (с учётом расходов на гипотетическое закрытие).
+    """
+
+    if position is None:
+        return cash
+
+    return cash + liquidation_value(
+        position["quantity"], price, fee, exit_slippage
+    )
+
+
 def find_exit(position, candle, check_gap):
     """
-    Ищем выход внутри свечи. Порядок проверки консервативный:
+    Ищем выход внутри свечи. Порядок проверки (консервативный):
 
-    1. Гэп: свеча открылась НИЖЕ стопа -> выход по цене открытия.
-    2. Low достиг стопа -> выход по стопу.
-    3. High достиг цели -> выход по цели.
+    1. Гэп вниз: свеча открылась НИЖЕ или на уровне стопа
+       -> STOP_GAP, исполнение по цене открытия (хуже стопа).
+    2. Гэп вверх: свеча открылась ВЫШЕ или на уровне цели
+       -> TARGET_GAP, исполнение по цене открытия (лучше цели).
+       Открытие — первая цена свечи, поэтому гэп вверх
+       исполняется раньше любого падения внутри свечи.
+    3. Low достиг стопа -> STOP по цене стопа.
+    4. High достиг цели -> TARGET по цене цели.
 
-    Если в одной свече достигнуты и стоп, и цель — побеждает стоп.
-    Цель исполняется ровно по цене цели (гэп вверх в плюс не
-    засчитывается — это сознательно осторожное допущение).
+    Если внутри одной свечи (без гэпа) достигнуты и стоп, и цель,
+    первым считается стоп: порядок движения цены внутри свечи
+    по OHLC неизвестен.
     """
 
-    if check_gap and candle["open"] <= position["stop"]:
-        return float(candle["open"]), "STOP_GAP"
+    if check_gap:
+        if candle["open"] <= position["stop"]:
+            return float(candle["open"]), "STOP_GAP"
+
+        if candle["open"] >= position["target"]:
+            return float(candle["open"]), "TARGET_GAP"
 
     if candle["low"] <= position["stop"]:
         return position["stop"], "STOP"
@@ -388,11 +424,12 @@ def find_exit(position, candle, check_gap):
     return None, None
 
 
-def open_position(previous, candle, index, cash, fee, slippage):
+def open_position(previous, candle, index, cash, equity,
+                  fee, entry_slippage, exit_slippage):
     """Открываем позицию по цене открытия свечи `index`."""
 
     open_price = float(candle["open"])
-    entry_price = open_price * (1 + slippage)
+    entry_price = open_price * (1 + entry_slippage)
     atr = float(previous["ATR"])
 
     if atr <= 0 or entry_price <= 0:
@@ -406,14 +443,16 @@ def open_position(previous, candle, index, cash, fee, slippage):
 
     target_price = entry_price + stop_distance * REWARD_RISK
 
-    risk_amount = cash * RISK_PER_TRADE
+    # Риск = 1,5% от ТЕКУЩЕГО equity.
+    risk_amount = equity * RISK_PER_TRADE
 
+    # Точный убыток на 1 единицу, если сделка закроется по стопу:
+    # заплатили entry_price + комиссия входа,
+    # получили stop_price с проскальзыванием выхода минус комиссия.
+    # Проскальзывание входа уже внутри entry_price (не считаем дважды).
     risk_per_unit = (
-        stop_distance +
-        entry_price * fee +
-        stop_price * fee +
-        entry_price * slippage +
-        stop_price * slippage
+        entry_price * (1 + fee)
+        - stop_price * (1 - exit_slippage) * (1 - fee)
     )
 
     if risk_per_unit <= 0:
@@ -421,9 +460,12 @@ def open_position(previous, candle, index, cash, fee, slippage):
 
     quantity = risk_amount / risk_per_unit
 
-    # Только спот: не тратим больше доступного баланса.
-    max_quantity = cash / (entry_price * (1 + fee))
+    # Только спот: стоимость покупки вместе с комиссией <= свободных денег.
+    max_quantity = cash / (entry_price * (1 + fee)) * (1 - 1e-12)
     quantity = min(quantity, max_quantity)
+
+    if quantity <= 0:
+        return None
 
     order_value = quantity * entry_price
 
@@ -433,7 +475,7 @@ def open_position(previous, candle, index, cash, fee, slippage):
     entry_fee = order_value * fee
     total_cost = order_value + entry_fee
 
-    if total_cost > cash + 1e-9:
+    if total_cost > cash:
         return None
 
     return {
@@ -442,21 +484,23 @@ def open_position(previous, candle, index, cash, fee, slippage):
         "entry_open": open_price,
         "entry": entry_price,
         "quantity": quantity,
+        "order_value": order_value,
         "stop": stop_price,
         "target": target_price,
         "entry_fee": entry_fee,
         "entry_total_cost": total_cost,
+        "cash_before_entry": cash,
         "planned_risk": quantity * risk_per_unit,
     }
 
 
 def close_position(position, raw_exit_price, reason,
-                   index, candle, fee, slippage, cash):
+                   index, candle, fee, exit_slippage, cash):
     """Закрываем позицию. Возвращаем новый баланс и запись о сделке."""
 
-    actual_exit = raw_exit_price * (1 - slippage)
+    exit_fill = raw_exit_price * (1 - exit_slippage)
 
-    proceeds = position["quantity"] * actual_exit
+    proceeds = position["quantity"] * exit_fill
     exit_fee = proceeds * fee
 
     new_cash = cash + proceeds - exit_fee
@@ -465,9 +509,11 @@ def close_position(position, raw_exit_price, reason,
         proceeds - exit_fee - position["entry_total_cost"]
     )
 
-    slippage_cost = position["quantity"] * (
-        (position["entry"] - position["entry_open"]) +
-        (raw_exit_price - actual_exit)
+    entry_slippage_cost = position["quantity"] * (
+        position["entry"] - position["entry_open"]
+    )
+    exit_slippage_cost = position["quantity"] * (
+        raw_exit_price - exit_fill
     )
 
     planned_risk = position["planned_risk"]
@@ -477,15 +523,25 @@ def close_position(position, raw_exit_price, reason,
         "exit_index": index,
         "entry_time": position["entry_time"],
         "exit_time": candle["timestamp"],
+        "entry_open": position["entry_open"],
         "entry_price": position["entry"],
-        "exit_price": actual_exit,
+        "raw_exit_price": raw_exit_price,
+        "exit_price": exit_fill,
         "quantity": position["quantity"],
+        "order_value": position["order_value"],
+        "cash_before_entry": position["cash_before_entry"],
+        "entry_total_cost": position["entry_total_cost"],
+        "planned_risk": planned_risk,
         "net_result": net_result,
         "r_multiple": (
             net_result / planned_risk if planned_risk > 0 else 0.0
         ),
+        "entry_fee": position["entry_fee"],
+        "exit_fee": exit_fee,
         "fees": position["entry_fee"] + exit_fee,
-        "slippage_cost": slippage_cost,
+        "entry_slippage_cost": entry_slippage_cost,
+        "exit_slippage_cost": exit_slippage_cost,
+        "slippage_cost": entry_slippage_cost + exit_slippage_cost,
         "candles_held": index - position["entry_index"] + 1,
         "reason": reason,
     }
@@ -493,8 +549,9 @@ def close_position(position, raw_exit_price, reason,
     return new_cash, trade
 
 
-def run_backtest(df, adx_threshold, fee, slippage,
-                 start_index=MIN_START_INDEX, signal_fn=None):
+def run_backtest(df, adx_threshold, fee, entry_slippage, exit_slippage,
+                 start_index=MIN_START_INDEX, signal_fn=None,
+                 initial_balance=INITIAL_BALANCE):
     """
     Одна непрерывная симуляция. Баланс не сбрасывается.
 
@@ -511,7 +568,8 @@ def run_backtest(df, adx_threshold, fee, slippage,
 
     rows = df.to_dict("records")
 
-    cash = INITIAL_BALANCE
+    cash = initial_balance
+    min_cash = cash
     position = None
     trades = []
 
@@ -524,10 +582,17 @@ def run_backtest(df, adx_threshold, fee, slippage,
     for i in range(start_index, len(rows)):
         candle = rows[i]
         previous = rows[i - 1]
+
         exited_now = False
+        held = None              # позиция, державшаяся в этой свече
+        cash_while_held = None   # свободные деньги, пока она была открыта
+        exit_reason_now = None
 
         # 1. Позиция, открытая на прошлых свечах.
         if position is not None:
+            held = position
+            cash_while_held = cash
+
             exit_price, reason = find_exit(
                 position, candle, check_gap=True
             )
@@ -535,18 +600,25 @@ def run_backtest(df, adx_threshold, fee, slippage,
             if exit_price is not None:
                 cash, trade = close_position(
                     position, exit_price, reason,
-                    i, candle, fee, slippage, cash,
+                    i, candle, fee, exit_slippage, cash,
                 )
                 trades.append(trade)
                 position = None
                 exited_now = True
+                exit_reason_now = reason
 
         # 2. Новый вход: только если свободны и не выходили на этой свече.
         if position is None and not exited_now:
             if signal_fn(previous, adx_threshold):
                 signal_index = i - 1
+
+                equity_now = current_equity(
+                    cash, None, None, fee, exit_slippage
+                )
+
                 new_position = open_position(
-                    previous, candle, i, cash, fee, slippage
+                    previous, candle, i, cash, equity_now,
+                    fee, entry_slippage, exit_slippage,
                 )
 
                 if new_position is not None:
@@ -554,6 +626,10 @@ def run_backtest(df, adx_threshold, fee, slippage,
 
                     position = new_position
                     cash -= position["entry_total_cost"]
+                    min_cash = min(min_cash, cash)
+
+                    held = position
+                    cash_while_held = cash
 
                     # 3. Свеча входа: проверяем её High и Low.
                     exit_price, reason = find_exit(
@@ -563,21 +639,39 @@ def run_backtest(df, adx_threshold, fee, slippage,
                     if exit_price is not None:
                         cash, trade = close_position(
                             position, exit_price, reason,
-                            i, candle, fee, slippage, cash,
+                            i, candle, fee, exit_slippage, cash,
                         )
                         trades.append(trade)
                         position = None
+                        exit_reason_now = reason
 
             elif blocked_only_by_adx(previous, adx_threshold):
                 filtered_signals += 1
 
-        # 4. Equity на закрытии свечи (с учётом открытой позиции).
+        # 4. Equity на закрытии свечи.
         if position is not None:
-            value_close = cash + position["quantity"] * float(candle["close"])
-            value_low = cash + position["quantity"] * float(candle["low"])
+            value_close = current_equity(
+                cash, position, float(candle["close"]),
+                fee, exit_slippage,
+            )
+            value_low = current_equity(
+                cash, position, float(candle["low"]),
+                fee, exit_slippage,
+            )
         else:
             value_close = cash
             value_low = cash
+
+            # Закрытие по цели внутри свечи: до цели цена могла
+            # успеть сходить к Low (порядок неизвестен -> берём худшее).
+            if held is not None and exit_reason_now == "TARGET":
+                value_low = min(
+                    cash,
+                    cash_while_held + liquidation_value(
+                        held["quantity"], float(candle["low"]),
+                        fee, exit_slippage,
+                    ),
+                )
 
         equity_time.append(candle["timestamp"])
         equity_close.append(value_close)
@@ -591,7 +685,7 @@ def run_backtest(df, adx_threshold, fee, slippage,
 
         cash, trade = close_position(
             position, float(last_candle["close"]), "END",
-            last_index, last_candle, fee, slippage, cash,
+            last_index, last_candle, fee, exit_slippage, cash,
         )
         trades.append(trade)
         position = None
@@ -600,7 +694,8 @@ def run_backtest(df, adx_threshold, fee, slippage,
         equity_low[-1] = min(equity_low[-1], cash)
 
     metrics = calculate_metrics(
-        trades, cash, equity_close, equity_low, filtered_signals
+        trades, cash, equity_close, equity_low,
+        filtered_signals, initial_balance,
     )
 
     equity_frame = pd.DataFrame({
@@ -614,6 +709,13 @@ def run_backtest(df, adx_threshold, fee, slippage,
         "trades": trades,
         "equity": equity_frame,
         "final_cash": cash,
+        "min_cash": min_cash,
+        "initial_balance": initial_balance,
+        "costs": {
+            "fee": fee,
+            "entry_slippage": entry_slippage,
+            "exit_slippage": exit_slippage,
+        },
     }
 
 
@@ -621,12 +723,19 @@ def run_backtest(df, adx_threshold, fee, slippage,
 # СТАТИСТИКА
 # ============================================================
 
-def calculate_drawdown(equity_close, equity_low):
+def calculate_drawdown(equity_close, equity_low,
+                       initial_balance=INITIAL_BALANCE):
     """
-    Максимальная просадка по equity на каждой свече.
+    Две РАЗНЫЕ величины:
 
-    DD по закрытиям: от максимума equity (включая стартовые 50 USDT).
-    DD внутри свечи: оценка по Low свечи (самый осторожный вариант).
+    1. DD по закрытым свечам (точная): от максимума equity на
+       закрытиях свечей (включая стартовый капитал) до текущего
+       equity на закрытии.
+
+    2. DD внутри свечи (ОЦЕНКА): то же, но с equity по Low свечи
+       относительно максимума на закрытии ПРЕДЫДУЩЕЙ свечи. OHLC
+       не говорит, в каком порядке цена ходила внутри свечи, поэтому
+       это грубая оценка «в худшем случае», а не точное значение.
     """
 
     if len(equity_close) == 0:
@@ -636,7 +745,7 @@ def calculate_drawdown(equity_close, equity_low):
     lows = np.array(equity_low, dtype=float)
 
     peaks_all = np.maximum.accumulate(
-        np.concatenate(([INITIAL_BALANCE], closes))
+        np.concatenate(([initial_balance], closes))
     )
 
     peak_now = peaks_all[1:]
@@ -665,8 +774,8 @@ def max_losing_streak(results):
     return longest
 
 
-def calculate_metrics(trades, final_cash, equity_close,
-                      equity_low, filtered_signals):
+def calculate_metrics(trades, final_cash, equity_close, equity_low,
+                      filtered_signals, initial_balance=INITIAL_BALANCE):
 
     results = [trade["net_result"] for trade in trades]
 
@@ -697,32 +806,41 @@ def calculate_metrics(trades, final_cash, equity_close,
         float(np.mean(results)) if results else 0.0
     )
 
-    expectancy_r = (
-        float(np.mean([trade["r_multiple"] for trade in trades]))
-        if trades else 0.0
-    )
+    r_values = [trade["r_multiple"] for trade in trades]
+
+    expectancy_r = float(np.mean(r_values)) if r_values else 0.0
+    worst_r = float(min(r_values)) if r_values else 0.0
 
     average_days = (
         float(np.mean([trade["candles_held"] for trade in trades]))
         if trades else 0.0
     )
 
-    total_fees = sum(trade["fees"] for trade in trades)
-    total_slippage = sum(trade["slippage_cost"] for trade in trades)
+    entry_fees = sum(trade["entry_fee"] for trade in trades)
+    exit_fees = sum(trade["exit_fee"] for trade in trades)
+    entry_slip = sum(trade["entry_slippage_cost"] for trade in trades)
+    exit_slip = sum(trade["exit_slippage_cost"] for trade in trades)
 
-    net_profit = final_cash - INITIAL_BALANCE
+    total_fees = entry_fees + exit_fees
+    total_slippage = entry_slip + exit_slip
+
+    net_profit = final_cash - initial_balance
 
     dd_close, dd_low = calculate_drawdown(
-        equity_close, equity_low
+        equity_close, equity_low, initial_balance
     )
 
     return {
         "balance": final_cash,
         "net_profit": net_profit,
-        "return_percent": net_profit / INITIAL_BALANCE * 100,
+        "return_percent": net_profit / initial_balance * 100,
         "gross_before_costs": net_profit + total_fees + total_slippage,
         "fees": total_fees,
+        "entry_fees": entry_fees,
+        "exit_fees": exit_fees,
         "slippage_cost": total_slippage,
+        "entry_slippage_cost": entry_slip,
+        "exit_slippage_cost": exit_slip,
         "trades": total_trades,
         "wins": len(wins),
         "losses": len(losses),
@@ -732,10 +850,13 @@ def calculate_metrics(trades, final_cash, equity_close,
         "average_loss": average_loss,
         "expectancy": expectancy,
         "expectancy_r": expectancy_r,
+        "worst_r": worst_r,
         "average_days": average_days,
         "max_losing_streak": max_losing_streak(results),
-        "max_drawdown": dd_close,
-        "max_drawdown_intrabar": dd_low,
+        "gap_stops": sum(1 for t in trades if t["reason"] == "STOP_GAP"),
+        "gap_targets": sum(1 for t in trades if t["reason"] == "TARGET_GAP"),
+        "max_drawdown_closed": dd_close,
+        "max_drawdown_intrabar_estimate": dd_low,
         "filtered": filtered_signals,
     }
 
@@ -763,7 +884,142 @@ def segment_returns(equity_values, segments=3):
 
 
 # ============================================================
-# АВТОПРОВЕРКИ
+# БУХГАЛТЕРСКИЕ ПРОВЕРКИ
+# ============================================================
+
+def verify_run(result, label):
+    """
+    Проверяет каждый прогон. При любой ошибке — AssertionError.
+    Все суммы пересчитываются заново из цен и количеств.
+    """
+
+    initial = result["initial_balance"]
+    fee = result["costs"]["fee"]
+    entry_slip = result["costs"]["entry_slippage"]
+    exit_slip = result["costs"]["exit_slippage"]
+
+    trades = result["trades"]
+    metrics = result["metrics"]
+    equity = result["equity"]
+
+    problems = []
+
+    # 1. Начальный баланс + чистые результаты = конечный баланс.
+    expected_cash = initial + sum(t["net_result"] for t in trades)
+
+    if abs(expected_cash - result["final_cash"]) > TOLERANCE:
+        problems.append("баланс != начальный + сумма сделок")
+
+    if len(equity) and abs(
+        equity["equity"].iloc[-1] - result["final_cash"]
+    ) > TOLERANCE:
+        problems.append("последний equity != итоговому балансу")
+
+    # 2. Комиссии и проскальзывание — пересчёт из цен.
+    recomputed_fees = 0.0
+    recomputed_slippage = 0.0
+
+    for t in trades:
+        q = t["quantity"]
+
+        entry_value = q * t["entry_price"]
+        exit_value = q * t["exit_price"]
+
+        e_fee = entry_value * fee
+        x_fee = exit_value * fee
+        e_slip = q * (t["entry_price"] - t["entry_open"])
+        x_slip = q * (t["raw_exit_price"] - t["exit_price"])
+
+        recomputed_fees += e_fee + x_fee
+        recomputed_slippage += e_slip + x_slip
+
+        if abs(t["entry_fee"] - e_fee) > TOLERANCE:
+            problems.append("комиссия входа не сходится")
+
+        if abs(t["exit_fee"] - x_fee) > TOLERANCE:
+            problems.append("комиссия выхода не сходится")
+
+        if abs(t["entry_slippage_cost"] - e_slip) > TOLERANCE:
+            problems.append("проскальзывание входа не сходится")
+
+        if abs(t["exit_slippage_cost"] - x_slip) > TOLERANCE:
+            problems.append("проскальзывание выхода не сходится")
+
+        if abs(t["entry_price"] - t["entry_open"] * (1 + entry_slip)) > TOLERANCE:
+            problems.append("цена входа != open * (1 + проскальз.)")
+
+        if abs(t["exit_price"] - t["raw_exit_price"] * (1 - exit_slip)) > TOLERANCE:
+            problems.append("цена выхода != цена * (1 - проскальз.)")
+
+        # Итог сделки = валовый результат минус все расходы.
+        identity = (
+            q * (t["raw_exit_price"] - t["entry_open"])
+            - e_fee - x_fee - e_slip - x_slip
+        )
+
+        if abs(t["net_result"] - identity) > TOLERANCE:
+            problems.append("результат сделки != валовый - расходы")
+
+        # Спот, без плеча, минимальный ордер.
+        if t["order_value"] < MIN_ORDER_VALUE - 1e-9:
+            problems.append("ордер меньше минимального")
+
+        if t["entry_total_cost"] > t["cash_before_entry"] + 1e-9:
+            problems.append("покупка больше свободного баланса (плечо)")
+
+        # Риск не больше 1,5% от equity перед входом.
+        if t["planned_risk"] > RISK_PER_TRADE * t["cash_before_entry"] + 1e-9:
+            problems.append("planned_risk больше 1,5% equity")
+
+        # Плановый риск = реальный убыток при исполнении стопа.
+        if t["reason"] == "STOP":
+            if abs(t["net_result"] + t["planned_risk"]) > TOLERANCE:
+                problems.append("убыток по стопу != planned_risk")
+
+        # Гэп вниз может быть только хуже планового риска.
+        if t["reason"] == "STOP_GAP":
+            if t["net_result"] > -t["planned_risk"] + TOLERANCE:
+                problems.append("убыток при гэпе меньше planned_risk")
+
+        if t["exit_index"] < t["entry_index"]:
+            problems.append("выход раньше входа")
+
+    if abs(metrics["fees"] - recomputed_fees) > TOLERANCE:
+        problems.append("сумма комиссий != пересчёту")
+
+    if abs(metrics["slippage_cost"] - recomputed_slippage) > TOLERANCE:
+        problems.append("сумма проскальзывания != пересчёту")
+
+    # 3. Максимум одна позиция; нет входа на свече выхода.
+    for first, second in zip(trades, trades[1:]):
+        if second["entry_index"] <= first["exit_index"]:
+            problems.append(
+                "позиции пересекаются или вход на свече выхода"
+            )
+            break
+
+    # 4. Свободный баланс не уходил в минус.
+    if result["min_cash"] < -1e-9:
+        problems.append("свободный баланс был отрицательным")
+
+    if len(equity) and (equity["equity"].min() < -1e-9):
+        problems.append("отрицательный equity")
+
+    if problems:
+        unique = sorted(set(problems))
+        raise AssertionError(f"{label}: " + "; ".join(unique))
+
+
+def accounting_ok(result):
+    try:
+        verify_run(result, "unit")
+        return True
+    except AssertionError:
+        return False
+
+
+# ============================================================
+# АВТОТЕСТЫ
 # ============================================================
 
 def check(name, condition, details=""):
@@ -788,47 +1044,72 @@ def make_test_frame(rows):
     return frame
 
 
+def always_signal(row, threshold):
+    return True
+
+
+def run_unit(rows, fee=0.0, entry_slippage=0.0, exit_slippage=0.0,
+             initial_balance=INITIAL_BALANCE):
+    frame = make_test_frame(rows)
+
+    return run_backtest(
+        frame, None, fee, entry_slippage, exit_slippage,
+        start_index=1, signal_fn=always_signal,
+        initial_balance=initial_balance,
+    )
+
+
+def near(a, b, tolerance=1e-6):
+    return abs(a - b) <= tolerance
+
+
 def test_engine_rules():
-    """Маленькие искусственные сценарии: проверяем правила исполнения."""
+    """Искусственные свечи: проверяем правила исполнения и расчёты."""
 
-    print("\nПроверка правил исполнения (искусственные свечи):")
+    print("\nПравила исполнения (искусственные свечи):")
 
-    always = lambda row, threshold: True
     ok = True
 
-    # A. На свече входа достигнуты и стоп, и цель -> STOP.
-    frame = make_test_frame([
-        (100, 100, 100, 100, 1.0),
-        (100, 104, 98, 100, 1.0),
-    ])
-    result = run_backtest(frame, None, 0.0, 0.0,
-                          start_index=1, signal_fn=always)
-    trade = result["trades"][0]
+    prev = (100, 100, 100, 100, 1.0)
+    entry = (100, 100.5, 99.5, 100, 1.0)
+
+    # A. Свеча входа: достигнуты и стоп, и цель -> STOP.
+    result = run_unit([prev, (100, 104, 98, 100, 1.0)])
+    t = result["trades"][0]
     ok &= check(
-        "A. Свеча входа: стоп и цель вместе -> выход по STOP",
-        trade["reason"] == "STOP"
-        and abs(trade["exit_price"] - 98.5) < 1e-9
-        and trade["exit_index"] == 1,
-        str(trade["reason"]),
+        "A. Свеча входа: стоп и цель вместе -> STOP",
+        t["reason"] == "STOP" and near(t["exit_price"], 98.5)
+        and t["exit_index"] == 1,
+        str(t["reason"]),
     )
 
-    # B. Гэп вниз за стоп -> выход по цене открытия, не по стопу.
-    #    + C. Новый вход не на свече выхода.
-    frame = make_test_frame([
-        (100, 100, 100, 100, 1.0),
-        (100, 100.5, 99.5, 100, 1.0),
+    # I. То же на следующей свече (без гэпа) -> STOP.
+    result = run_unit([prev, entry, (100, 104, 98, 100, 1.0)])
+    t = result["trades"][0]
+    ok &= check(
+        "I. Обычная свеча: стоп и цель вместе -> STOP",
+        t["reason"] == "STOP" and near(t["exit_price"], 98.5),
+        str(t["reason"]),
+    )
+
+    # B. Гэп вниз ниже стопа: убыток больше планового риска.
+    result = run_unit([
+        prev, entry,
         (97, 98, 96, 97, 1.0),
         (97, 98, 96, 97, 1.0),
     ])
-    result = run_backtest(frame, None, 0.0, 0.0,
-                          start_index=1, signal_fn=always)
     first = result["trades"][0]
     ok &= check(
-        "B. Гэп вниз: выход по открытию (97), а не по стопу (98.5)",
-        first["reason"] == "STOP_GAP"
-        and abs(first["exit_price"] - 97.0) < 1e-9,
+        "B. Гэп вниз: выход по открытию (97), не по стопу (98.5)",
+        first["reason"] == "STOP_GAP" and near(first["exit_price"], 97.0),
         f"{first['reason']} @ {first['exit_price']}",
     )
+    ok &= check(
+        "B2. Убыток при гэпе больше planned_risk "
+        f"({first['r_multiple']:.2f}R)",
+        first["net_result"] < -first["planned_risk"] - 1e-9,
+    )
+
     second = result["trades"][1]
     ok &= check(
         "C. Новый вход не на свече закрытия прошлой сделки",
@@ -836,51 +1117,199 @@ def test_engine_rules():
         f"вход #2 на свече {second['entry_index']}",
     )
 
-    # D. Цель достигнута на последней свече -> TARGET, а не END.
-    frame = make_test_frame([
-        (100, 100, 100, 100, 1.0),
-        (100, 100.5, 99.5, 100, 1.0),
-        (100, 103.5, 99.9, 103, 1.0),
-    ])
-    result = run_backtest(frame, None, 0.0, 0.0,
-                          start_index=1, signal_fn=always)
-    trade = result["trades"][0]
+    # G. Выгодный гэп выше цели: исполнение по открытию + проскальзывание.
+    result = run_unit(
+        [prev, entry, (105, 106, 104, 105.5, 1.0)],
+        exit_slippage=0.001,
+    )
+    t = result["trades"][0]
+    ok &= check(
+        "G. Гэп выше цели: TARGET_GAP по открытию с проскальзыванием",
+        t["reason"] == "TARGET_GAP"
+        and near(t["raw_exit_price"], 105.0)
+        and near(t["exit_price"], 105.0 * 0.999),
+        f"{t['reason']} @ {t['raw_exit_price']}",
+    )
+
+    # H. Гэп выше цели и в той же свече падение ниже стопа: цель первая.
+    result = run_unit([prev, entry, (105, 106, 90, 100, 1.0)])
+    t = result["trades"][0]
+    ok &= check(
+        "H. Гэп выше цели, затем падение ниже стопа -> TARGET_GAP",
+        t["reason"] == "TARGET_GAP" and near(t["raw_exit_price"], 105.0),
+        str(t["reason"]),
+    )
+
+    # D. Цель на последней свече.
+    result = run_unit([prev, entry, (100, 103.5, 99.9, 103, 1.0)])
+    t = result["trades"][0]
     ok &= check(
         "D. Последняя свеча проверяется на цель (TARGET, не END)",
-        trade["reason"] == "TARGET"
-        and abs(trade["exit_price"] - 103.0) < 1e-9,
-        str(trade["reason"]),
+        t["reason"] == "TARGET" and near(t["exit_price"], 103.0),
+        str(t["reason"]),
     )
 
-    # E. Вход на последней свече без выхода -> END по Close.
-    frame = make_test_frame([
-        (100, 100, 100, 100, 1.0),
-        (100, 100.5, 99.5, 100.2, 1.0),
-    ])
-    result = run_backtest(frame, None, 0.0, 0.0,
-                          start_index=1, signal_fn=always)
-    trade = result["trades"][0]
+    # E. Вход на последней свече -> END по Close.
+    result = run_unit([prev, (100, 100.5, 99.5, 100.2, 1.0)])
+    t = result["trades"][0]
     ok &= check(
         "E. Остаток позиции закрывается по последнему Close (END)",
-        trade["reason"] == "END"
-        and abs(trade["exit_price"] - 100.2) < 1e-9,
-        str(trade["reason"]),
+        t["reason"] == "END" and near(t["exit_price"], 100.2),
+        str(t["reason"]),
     )
 
-    # F. Комиссия и проскальзывание реально уменьшают результат.
-    frame = make_test_frame([
-        (100, 100, 100, 100, 1.0),
-        (100, 100.5, 99.5, 100, 1.0),
-        (100, 103.5, 99.9, 103, 1.0),
+    # J. Слишком маленький ордер (большой ATR -> маленькая позиция).
+    result = run_unit([
+        (100, 100, 100, 100, 20.0),
+        (100, 101, 99, 100, 20.0),
     ])
-    free = run_backtest(frame, None, 0.0, 0.0,
-                        start_index=1, signal_fn=always)
-    costly = run_backtest(frame, None, 0.002, 0.002,
-                          start_index=1, signal_fn=always)
     ok &= check(
-        "F. Расходы уменьшают прибыль сделки",
-        costly["trades"][0]["net_result"]
-        < free["trades"][0]["net_result"],
+        "J. Ордер меньше 5 USDT не открывается",
+        len(result["trades"]) == 0,
+        f"сделок: {len(result['trades'])}",
+    )
+
+    # K. Баланс 4 USDT: даже на весь баланс ордер < 5 USDT.
+    result = run_unit(
+        [prev, (100, 100.5, 99.5, 100, 1.0)],
+        initial_balance=4.0,
+    )
+    ok &= check(
+        "K. Недостаточно денег для минимального ордера -> нет сделки",
+        len(result["trades"]) == 0,
+    )
+
+    # L. Позиция больше баланса не открывается (нет плеча).
+    result = run_unit(
+        [
+            (100, 100, 100, 100, 0.01),
+            (100, 100.2, 99.9, 100, 0.01),
+        ],
+        fee=0.001,
+    )
+    t = result["trades"][0]
+    ok &= check(
+        "L. Покупка ограничена балансом (спот, без плеча, баланс >= 0)",
+        t["entry_total_cost"] <= 50.0 + 1e-9
+        and result["min_cash"] >= -1e-9,
+        f"стоимость {t['entry_total_cost']:.6f}",
+    )
+
+    # M. Комиссии: ручной расчёт.
+    result = run_unit(
+        [prev, entry, (100, 103.5, 99.9, 103, 1.0)],
+        fee=0.001,
+    )
+    t = result["trades"][0]
+    risk_per_unit = 100 * 1.001 - 98.5 * 0.999
+    qty = 0.75 / risk_per_unit
+    expected = qty * (103 * 0.999 - 100 * 1.001)
+    ok &= check(
+        "M. Комиссии: результат сделки совпадает с ручным расчётом",
+        near(t["net_result"], expected, 1e-8)
+        and near(t["fees"], qty * 100 * 0.001 + qty * 103 * 0.001, 1e-8),
+        f"{t['net_result']:.8f} vs {expected:.8f}",
+    )
+
+    # O. Раздельное проскальзывание входа и выхода.
+    result = run_unit(
+        [prev, entry, (100, 104, 99.5, 103.5, 1.0)],
+        fee=0.001, entry_slippage=0.001, exit_slippage=0.002,
+    )
+    t = result["trades"][0]
+    q = t["quantity"]
+    exit_fill = 103.1 * (1 - 0.002)
+    ok &= check(
+        "O. Проскальзывание входа и выхода считается отдельно",
+        t["reason"] == "TARGET"
+        and near(t["entry_slippage_cost"], q * 0.1, 1e-8)
+        and near(t["exit_slippage_cost"], q * (103.1 - exit_fill), 1e-8),
+        f"вход {t['entry_slippage_cost']:.6f}, "
+        f"выход {t['exit_slippage_cost']:.6f}",
+    )
+
+    # N. Риск 1,5%: убыток по стопу = 0,75; второй вход — от нового equity.
+    result = run_unit(
+        [
+            prev, entry,
+            (100, 100.2, 98.0, 98.5, 1.0),
+            (98.5, 99, 98, 98.6, 1.0),
+        ],
+        fee=0.002, entry_slippage=0.002, exit_slippage=0.002,
+    )
+    t1, t2 = result["trades"][0], result["trades"][1]
+    ok &= check(
+        "N1. Убыток по стопу равен 1,5% от 50 = 0,75 USDT "
+        "(с комиссиями и проскальзыванием)",
+        t1["reason"] == "STOP"
+        and near(t1["planned_risk"], 0.75)
+        and near(t1["net_result"], -0.75),
+        f"{t1['net_result']:.6f}",
+    )
+    ok &= check(
+        "N2. Второй вход: риск 1,5% от ТЕКУЩЕГО баланса (49,25)",
+        near(t2["cash_before_entry"], 49.25)
+        and near(t2["planned_risk"], 0.015 * 49.25),
+        f"{t2['planned_risk']:.6f}",
+    )
+    ok &= check(
+        "N3. Бухгалтерия сходится (комиссии, проскальзывание, баланс)",
+        accounting_ok(result),
+    )
+
+    # Q. Просадка по equity учитывает нереализованный убыток.
+    result = run_unit([
+        prev,
+        (100, 100.2, 99.0, 99.0, 1.0),
+        (99, 99.5, 98.8, 98.9, 1.0),
+        (98.9, 101, 98.7, 100.5, 1.0),
+    ])
+    dd = result["metrics"]["max_drawdown_closed"]
+    ok &= check(
+        "Q. Просадка включает нереализованный убыток "
+        "(1,1% при прибыльной сделке)",
+        near(dd, 1.1) and result["metrics"]["net_profit"] > 0,
+        f"DD {dd:.4f}%",
+    )
+
+    # P. Максимальная просадка: ручной пример.
+    dd_close, dd_low = calculate_drawdown(
+        [55, 44, 60], [54, 40, 58], initial_balance=50
+    )
+    ok &= check(
+        "P. Макс. просадка: 20% по закрытиям, ~27,27% оценка внутри свечи",
+        near(dd_close, 20.0) and near(dd_low, (55 - 40) / 55 * 100),
+        f"{dd_close:.4f} / {dd_low:.4f}",
+    )
+
+    # R. Equity открытой позиции учитывает расходы на закрытие.
+    result = run_unit(
+        [
+            prev,
+            (100, 100.2, 99.0, 99.0, 1.0),
+            (99, 99.5, 98.8, 98.9, 1.0),
+        ],
+        fee=0.001, exit_slippage=0.001,
+    )
+    q = result["trades"][0]["quantity"]
+    expected = 50 - q * 100 * 1.001 + q * 99 * 0.999 * 0.999
+    ok &= check(
+        "R. Equity открытой позиции = кэш + стоимость закрытия "
+        "(с комиссией и проскальзыванием)",
+        near(result["equity"]["equity"].iloc[0], expected, 1e-8),
+        f"{result['equity']['equity'].iloc[0]:.8f} vs {expected:.8f}",
+    )
+
+    # S. Оценка внутрисвечной просадки при закрытии по цели.
+    result = run_unit([
+        prev, entry, (100, 103.5, 99.0, 103, 1.0),
+    ])
+    row = result["equity"].iloc[1]
+    ok &= check(
+        "S. Свеча закрытия по цели: оценка Low учитывает заход к минимуму",
+        near(row["equity_low"], 0.5 * 99.0, 1e-5)
+        and row["equity"] > row["equity_low"],
+        f"low {row['equity_low']:.4f}, close {row['equity']:.4f}",
     )
 
     return ok
@@ -981,7 +1410,6 @@ def test_adx(df):
     )
     ok &= check("Все значения DI, DX, ADX в диапазоне 0–100", inside)
 
-    # Контрольный пример: идеальный рост -> -DI = 0, DX = 100, ADX = 100.
     steps = pd.Series(np.arange(80, dtype=float))
     low = 100 + steps
     high = low + 1
@@ -994,6 +1422,11 @@ def test_adx(df):
     )
 
     return ok
+
+
+def scenario_costs(name):
+    costs = SCENARIOS[name]
+    return costs["fee"], costs["entry_slippage"], costs["exit_slippage"]
 
 
 def test_no_lookahead(df):
@@ -1032,14 +1465,13 @@ def test_no_lookahead(df):
     )
 
     # 2. Сделки не меняются, если отрезать будущее.
-    fee = SCENARIOS["NORMAL"]["fee"]
-    slippage = SCENARIOS["NORMAL"]["slippage"]
+    fee, entry_slip, exit_slip = scenario_costs("NORMAL")
 
     consistent = True
     compared = 0
 
     for threshold in [None, 25]:
-        full = run_backtest(df, threshold, fee, slippage)
+        full = run_backtest(df, threshold, fee, entry_slip, exit_slip)
 
         full_closed = {
             (
@@ -1057,7 +1489,9 @@ def test_no_lookahead(df):
 
         for cut in cuts:
             part_df = add_indicators(raw.iloc[:cut].reset_index(drop=True))
-            part = run_backtest(part_df, threshold, fee, slippage)
+            part = run_backtest(
+                part_df, threshold, fee, entry_slip, exit_slip
+            )
 
             for t in part["trades"]:
                 compared += 1
@@ -1086,14 +1520,12 @@ def test_no_lookahead(df):
         consistent,
     )
 
-    # 3. Решение о входе не зависит от High/Low/Close самой свечи входа.
-    #    Портим эти значения у свечи входа (open не трогаем):
-    #    вход на этой свече должен остаться прежним.
+    # 3. Решение о входе не зависит от High/Low/Close свечи входа.
     unchanged = True
     checked = 0
 
     for threshold in [None, 25]:
-        base = run_backtest(df, threshold, fee, slippage)
+        base = run_backtest(df, threshold, fee, entry_slip, exit_slip)
         trades = base["trades"]
 
         if not trades:
@@ -1112,7 +1544,8 @@ def test_no_lookahead(df):
                 mod.at[e, "high"] = max(float(mod.at[e, "high"]), new_close)
 
                 changed = run_backtest(
-                    add_indicators(mod), threshold, fee, slippage
+                    add_indicators(mod), threshold,
+                    fee, entry_slip, exit_slip,
                 )
 
                 old_entries = {
@@ -1140,37 +1573,9 @@ def test_no_lookahead(df):
     return ok
 
 
-def verify_run(result, label):
-    """Бухгалтерские проверки каждого прогона."""
-
-    trades = result["trades"]
-    equity = result["equity"]
-
-    expected = INITIAL_BALANCE + sum(t["net_result"] for t in trades)
-
-    problems = []
-
-    if abs(expected - result["final_cash"]) > 1e-6:
-        problems.append("баланс не равен 50 + сумма сделок")
-
-    if len(equity) and abs(equity["equity"].iloc[-1] - result["final_cash"]) > 1e-6:
-        problems.append("последний equity не равен итоговому балансу")
-
-    if len(equity) and equity["equity"].min() < -1e-9:
-        problems.append("отрицательный equity")
-
-    for t in trades:
-        if t["exit_index"] < t["entry_index"]:
-            problems.append("выход раньше входа")
-            break
-
-    if problems:
-        raise AssertionError(f"{label}: " + "; ".join(problems))
-
-
 def run_self_tests(df):
     print("\n" + "=" * 75)
-    print("АВТОПРОВЕРКИ")
+    print("АВТОТЕСТЫ")
     print("=" * 75)
 
     ok = True
@@ -1178,7 +1583,7 @@ def run_self_tests(df):
     ok &= test_adx(df)
     ok &= test_no_lookahead(df)
 
-    print("\nИтог автопроверок:", "ВСЕ ПРОЙДЕНЫ" if ok else "ЕСТЬ ОШИБКИ")
+    print("\nИтог автотестов:", "ВСЕ ПРОЙДЕНЫ" if ok else "ЕСТЬ ОШИБКИ")
 
     return ok
 
@@ -1216,17 +1621,18 @@ def print_scenario(scenario_name, costs, entries):
     print("\n" + "=" * 75)
     print(
         f"СЦЕНАРИЙ {scenario_name}: комиссия {costs['fee'] * 100:.2f}%, "
-        f"проскальзывание {costs['slippage'] * 100:.2f}%"
+        f"проскальзывание входа {costs['entry_slippage'] * 100:.2f}%, "
+        f"выхода {costs['exit_slippage'] * 100:.2f}%"
     )
     print("=" * 75)
 
     print("\nИтог (непрерывный тест, баланс не сбрасывался):")
     print(
         f"{'Стратегия':9}| {'Баланс':>8} | {'Чист.приб.':>10} | "
-        f"{'Доходн.':>8} | {'DD экв.':>7} | {'DD св.':>6} | "
+        f"{'Доходн.':>8} | {'DD закр.':>8} | {'DD~внутр':>8} | "
         f"{'Сделок':>6} | {'Отсеяно':>7}"
     )
-    print("-" * 75)
+    print("-" * 80)
 
     for name, metrics, _ in entries:
         print(
@@ -1234,8 +1640,8 @@ def print_scenario(scenario_name, costs, entries):
             f"{metrics['balance']:8.2f} | "
             f"{metrics['net_profit']:+10.2f} | "
             f"{metrics['return_percent']:+7.1f}% | "
-            f"{metrics['max_drawdown']:6.1f}% | "
-            f"{metrics['max_drawdown_intrabar']:5.1f}% | "
+            f"{metrics['max_drawdown_closed']:7.1f}% | "
+            f"~{metrics['max_drawdown_intrabar_estimate']:6.1f}% | "
             f"{metrics['trades']:6d} | "
             f"{metrics['filtered']:7d}"
         )
@@ -1244,9 +1650,9 @@ def print_scenario(scenario_name, costs, entries):
     print(
         f"{'Стратегия':9}| {'Win%':>5} | {'PF':>5} | "
         f"{'Ср.приб.':>8} | {'Ср.убыт.':>8} | {'Expect.':>8} | "
-        f"{'Exp.R':>6} | {'Дней':>5} | {'Серия-':>6}"
+        f"{'Exp.R':>6} | {'Худш.R':>6} | {'Дней':>5} | {'Серия-':>6}"
     )
-    print("-" * 75)
+    print("-" * 80)
 
     for name, metrics, _ in entries:
         print(
@@ -1257,17 +1663,18 @@ def print_scenario(scenario_name, costs, entries):
             f"{metrics['average_loss']:+8.3f} | "
             f"{metrics['expectancy']:+8.3f} | "
             f"{metrics['expectancy_r']:+6.2f} | "
+            f"{metrics['worst_r']:+6.2f} | "
             f"{metrics['average_days']:5.1f} | "
             f"{metrics['max_losing_streak']:6d}"
         )
 
     print("\nРасходы и доходность по частям (одна кривая equity):")
     print(
-        f"{'Стратегия':9}| {'Комисс.':>8} | {'Проскальз.':>10} | "
-        f"{'До расходов':>11} | {'Часть 1':>8} | {'Часть 2':>8} | "
-        f"{'Часть 3':>8}"
+        f"{'Стратегия':9}| {'Комисс.':>7} | {'Скольж.вх':>9} | "
+        f"{'Скольж.вых':>10} | {'До расх.':>8} | {'Часть 1':>8} | "
+        f"{'Часть 2':>8} | {'Часть 3':>8}"
     )
-    print("-" * 75)
+    print("-" * 85)
 
     for name, metrics, equity in entries:
         parts = segment_returns(equity["equity"])
@@ -1275,9 +1682,10 @@ def print_scenario(scenario_name, costs, entries):
 
         print(
             f"{name:9}| "
-            f"{metrics['fees']:8.2f} | "
-            f"{metrics['slippage_cost']:10.2f} | "
-            f"{metrics['gross_before_costs']:+11.2f} | "
+            f"{metrics['fees']:7.2f} | "
+            f"{metrics['entry_slippage_cost']:9.2f} | "
+            f"{metrics['exit_slippage_cost']:10.2f} | "
+            f"{metrics['gross_before_costs']:+8.2f} | "
             f"{part_text}"
         )
 
@@ -1286,19 +1694,19 @@ def save_outputs(results_rows, trade_rows, equity_columns):
     os.makedirs(OUTPUT_DIR, exist_ok=True)
 
     pd.DataFrame(results_rows).to_csv(
-        os.path.join(OUTPUT_DIR, "backtest_14_2_results.csv"),
+        os.path.join(OUTPUT_DIR, "backtest_14_3_results.csv"),
         index=False,
     )
 
     pd.DataFrame(trade_rows).to_csv(
-        os.path.join(OUTPUT_DIR, "backtest_14_2_trades.csv"),
+        os.path.join(OUTPUT_DIR, "backtest_14_3_trades.csv"),
         index=False,
     )
 
     equity_frame = pd.DataFrame(equity_columns)
     equity_frame.index.name = "timestamp"
     equity_frame.to_csv(
-        os.path.join(OUTPUT_DIR, "backtest_14_2_equity.csv")
+        os.path.join(OUTPUT_DIR, "backtest_14_3_equity.csv")
     )
 
 
@@ -1321,7 +1729,7 @@ def main():
     if RUN_SELF_TESTS:
         if not run_self_tests(df):
             raise SystemExit(
-                "Автопроверки не пройдены. Тест остановлен: "
+                "Автотесты не пройдены. Тест остановлен: "
                 "результатам доверять нельзя."
             )
 
@@ -1360,7 +1768,8 @@ def main():
                 df,
                 threshold,
                 costs["fee"],
-                costs["slippage"],
+                costs["entry_slippage"],
+                costs["exit_slippage"],
                 start_index=start_index,
             )
 
@@ -1392,12 +1801,16 @@ def main():
     save_outputs(results_rows, trade_rows, equity_columns)
 
     print("\n" + "=" * 75)
+    print("Бухгалтерские проверки пройдены для всех прогонов.")
     print("Файлы сохранены в папке:", OUTPUT_DIR)
-    print("  backtest_14_2_results.csv — сводка")
-    print("  backtest_14_2_trades.csv  — все сделки")
-    print("  backtest_14_2_equity.csv  — equity на каждой свече")
-    print("\nDD экв. — максимальная просадка по equity на закрытиях свечей.")
-    print("DD св.  — осторожная оценка с учётом Low свечи.")
+    print("  backtest_14_3_results.csv — сводка")
+    print("  backtest_14_3_trades.csv  — все сделки")
+    print("  backtest_14_3_equity.csv  — equity на каждой свече")
+    print("\nDD закр.  — просадка equity по закрытиям свечей (с учётом")
+    print("            открытой позиции и расходов на её закрытие).")
+    print("DD~внутр  — ОЦЕНКА по Low свечи. OHLC не показывает порядок")
+    print("            движения цены внутри свечи, значение приблизительное.")
+    print("Худш.R    — худшая сделка в долях планового риска (гэп даёт < -1).")
     print("Мало сделок = низкая статистическая надёжность выводов.")
     print(f"\nBACKTEST {VERSION} ЗАВЕРШЁН")
     print("Историческая симуляция. Реальные сделки не выполнялись.")
