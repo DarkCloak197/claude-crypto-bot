@@ -6,14 +6,14 @@ import pandas as pd
 from data import get_all_market_data
 
 # ============================================================
-# BACKTEST 14.3 — ИСПОЛНЕНИЕ, РИСК, РАСХОДЫ, БУХГАЛТЕРИЯ
-# Стратегия, индикаторы и торговые параметры — как в 14.2.
-# Исправлены: расчёт риска, раздельное проскальзывание,
-# equity с расходами на закрытие, гэпы стопа и цели,
-# проверка минимального ордера и баланса, бухгалтерские проверки.
+# BACKTEST 14.3.1 — ПРОСАДКА High→Low, ADX, ПРОВЕРКА OHLC
+# Стратегия, индикаторы и торговые параметры — как в 14.3.
+# Изменено: дополнительная оценка внутрисвечной просадки
+# (максимум equity по High, затем падение к Low), граница ADX
+# на 28 свечах, проверка корректности OHLC перед индикаторами.
 # ============================================================
 
-VERSION = "14.3"
+VERSION = "14.3.1"
 
 # ---------- Параметры стратегии (НЕ менялись) ----------
 INITIAL_BALANCE = 50.0
@@ -148,7 +148,9 @@ def calculate_adx(high, low, close, period=ADX_PERIOD):
     6. Первый ADX = среднее первых `period` значений DX.
     7. Дальше: ADX = (ADX_пред * (period-1) + DX) / period.
 
-    Первый ADX появляется на индексе 2*period - 1 (для 14 — это 27).
+    Первый ADX появляется на индексе 2*period - 1 (для 14 — это 27),
+    то есть при ровно 28 свечах ADX уже есть (на последней свече).
+    При 27 свечах ADX ещё нет, но DI и DX считаются с индекса 14.
     """
 
     h = high.to_numpy(dtype=float)
@@ -161,7 +163,7 @@ def calculate_adx(high, low, close, period=ADX_PERIOD):
     dx = np.full(n, np.nan)
     adx = np.full(n, np.nan)
 
-    if n < 2 * period + 1:
+    if n < period + 1:
         return pd.DataFrame(
             {
                 "PLUS_DI": plus_di,
@@ -217,10 +219,13 @@ def calculate_adx(high, low, close, period=ADX_PERIOD):
             dx[i] = 0.0
 
     first_adx = 2 * period - 1
-    adx[first_adx] = dx[period:first_adx + 1].mean()
 
-    for i in range(first_adx + 1, n):
-        adx[i] = (adx[i - 1] * (period - 1) + dx[i]) / period
+    # Нужно минимум 2*period свечей (индексы 0..2*period-1).
+    if n >= 2 * period:
+        adx[first_adx] = dx[period:first_adx + 1].mean()
+
+        for i in range(first_adx + 1, n):
+            adx[i] = (adx[i - 1] * (period - 1) + dx[i]) / period
 
     return pd.DataFrame(
         {
@@ -233,8 +238,95 @@ def calculate_adx(high, low, close, period=ADX_PERIOD):
     )
 
 
+def validate_ohlc(df):
+    """
+    Проверка корректности свечей ДО расчёта индикаторов.
+
+    Для каждой свечи:
+      - Open, High, Low, Close — конечные числа и строго > 0;
+      - High >= Open, Close и Low;
+      - Low  <= Open, Close и High.
+
+    При ошибке бросает ValueError: номер свечи, индекс, дата и причина.
+    """
+
+    required = ["open", "high", "low", "close"]
+
+    missing = [c for c in required if c not in df.columns]
+
+    if missing:
+        raise ValueError(f"Отсутствуют столбцы OHLC: {missing}")
+
+    has_time = "timestamp" in df.columns
+    problems = []
+
+    for pos in range(len(df)):
+        row = df.iloc[pos]
+
+        try:
+            o = float(row["open"])
+            h = float(row["high"])
+            l = float(row["low"])
+            c = float(row["close"])
+        except (TypeError, ValueError):
+            problems.append((pos, "цена не является числом"))
+            continue
+
+        reasons = []
+
+        for name, value in (("Open", o), ("High", h),
+                            ("Low", l), ("Close", c)):
+            if not np.isfinite(value):
+                reasons.append(f"{name} не число (NaN/inf)")
+            elif value <= 0:
+                reasons.append(
+                    f"{name} = {value} — цена должна быть строго больше 0"
+                )
+
+        if not reasons:
+            if h < o:
+                reasons.append(f"High ({h}) меньше Open ({o})")
+            if h < c:
+                reasons.append(f"High ({h}) меньше Close ({c})")
+            if h < l:
+                reasons.append(f"High ({h}) меньше Low ({l})")
+            if l > o:
+                reasons.append(f"Low ({l}) больше Open ({o})")
+            if l > c:
+                reasons.append(f"Low ({l}) больше Close ({c})")
+
+        for reason in reasons:
+            problems.append((pos, reason))
+
+    if not problems:
+        return
+
+    lines = []
+
+    for pos, reason in problems[:10]:
+        label = df.index[pos]
+        when = ""
+
+        if has_time:
+            when = f", дата {df.iloc[pos]['timestamp']}"
+
+        lines.append(f"  - Свеча №{pos} (индекс {label}{when}): {reason}")
+
+    extra = ""
+
+    if len(problems) > 10:
+        extra = f"\n  ... и ещё проблем: {len(problems) - 10}"
+
+    raise ValueError(
+        f"Некорректные данные OHLC (проблем: {len(problems)}):\n"
+        + "\n".join(lines) + extra
+    )
+
+
 def add_indicators(df):
     """Рассчитываем технические индикаторы."""
+
+    validate_ohlc(df)
 
     df = df.copy()
 
@@ -576,6 +668,7 @@ def run_backtest(df, adx_threshold, fee, entry_slippage, exit_slippage,
     equity_time = []
     equity_close = []
     equity_low = []
+    equity_high = []
 
     filtered_signals = 0
 
@@ -648,7 +741,8 @@ def run_backtest(df, adx_threshold, fee, entry_slippage, exit_slippage,
             elif blocked_only_by_adx(previous, adx_threshold):
                 filtered_signals += 1
 
-        # 4. Equity на закрытии свечи.
+        # 4. Equity на закрытии свечи и границы внутри свечи (оценка).
+        #    Порядок движения цены внутри свечи по OHLC неизвестен.
         if position is not None:
             value_close = current_equity(
                 cash, position, float(candle["close"]),
@@ -658,13 +752,18 @@ def run_backtest(df, adx_threshold, fee, entry_slippage, exit_slippage,
                 cash, position, float(candle["low"]),
                 fee, exit_slippage,
             )
+            value_high = current_equity(
+                cash, position, float(candle["high"]),
+                fee, exit_slippage,
+            )
         else:
             value_close = cash
             value_low = cash
+            value_high = cash
 
-            # Закрытие по цели внутри свечи: до цели цена могла
-            # успеть сходить к Low (порядок неизвестен -> берём худшее).
             if held is not None and exit_reason_now == "TARGET":
+                # Закрытие по цели внутри свечи: до цели цена могла
+                # успеть сходить к Low (берём худшее).
                 value_low = min(
                     cash,
                     cash_while_held + liquidation_value(
@@ -673,9 +772,24 @@ def run_backtest(df, adx_threshold, fee, entry_slippage, exit_slippage,
                     ),
                 )
 
+            elif held is not None and exit_reason_now == "STOP":
+                # Закрытие по стопу внутри свечи: до стопа цена могла
+                # успеть подняться к High (но не выше цели — иначе
+                # сработала бы цель).
+                peak_price = min(float(candle["high"]), held["target"])
+
+                value_high = max(
+                    cash,
+                    cash_while_held + liquidation_value(
+                        held["quantity"], peak_price,
+                        fee, exit_slippage,
+                    ),
+                )
+
         equity_time.append(candle["timestamp"])
         equity_close.append(value_close)
         equity_low.append(value_low)
+        equity_high.append(value_high)
 
     # Позиция осталась открытой: закрываем по последнему Close.
     # (Стоп и цель последней свечи уже проверены в основном цикле.)
@@ -692,9 +806,10 @@ def run_backtest(df, adx_threshold, fee, entry_slippage, exit_slippage,
 
         equity_close[-1] = cash
         equity_low[-1] = min(equity_low[-1], cash)
+        equity_high[-1] = max(equity_high[-1], cash)
 
     metrics = calculate_metrics(
-        trades, cash, equity_close, equity_low,
+        trades, cash, equity_close, equity_low, equity_high,
         filtered_signals, initial_balance,
     )
 
@@ -702,6 +817,7 @@ def run_backtest(df, adx_threshold, fee, entry_slippage, exit_slippage,
         "timestamp": equity_time,
         "equity": equity_close,
         "equity_low": equity_low,
+        "equity_high": equity_high,
     })
 
     return {
@@ -724,26 +840,41 @@ def run_backtest(df, adx_threshold, fee, entry_slippage, exit_slippage,
 # ============================================================
 
 def calculate_drawdown(equity_close, equity_low,
-                       initial_balance=INITIAL_BALANCE):
+                       initial_balance=INITIAL_BALANCE,
+                       equity_high=None):
     """
-    Две РАЗНЫЕ величины:
+    Три РАЗНЫЕ величины (в процентах). Только первая — точная.
 
-    1. DD по закрытым свечам (точная): от максимума equity на
-       закрытиях свечей (включая стартовый капитал) до текущего
-       equity на закрытии.
+    1. DD по закрытым свечам (ТОЧНАЯ для данных на закрытиях):
+       от максимума equity на закрытиях свечей (включая стартовый
+       капитал) до equity на закрытии.
 
-    2. DD внутри свечи (ОЦЕНКА): то же, но с equity по Low свечи
-       относительно максимума на закрытии ПРЕДЫДУЩЕЙ свечи. OHLC
-       не говорит, в каком порядке цена ходила внутри свечи, поэтому
-       это грубая оценка «в худшем случае», а не точное значение.
+    2. DD~Low (ОЦЕНКА): от максимума по закрытиям ПРЕДЫДУЩИХ свечей
+       до equity по Low текущей свечи.
+
+    3. DD~H→L (ОЦЕНКА, осторожная): допускаем, что внутри свечи цена
+       сначала дошла до High (новый возможный максимум equity), а
+       затем упала к Low. Максимум берётся по всем High (прошлых свечей
+       и текущей). OHLC не показывает, что было раньше — High или Low,
+       поэтому это не точная просадка, а оценка «в худшем случае».
+
+    equity_high: equity открытой позиции по High свечи (с расходами на
+    гипотетическое закрытие). Если не передан, берутся закрытия.
+    Возвращает: (dd_closed, dd_low_estimate, dd_high_low_estimate).
     """
 
     if len(equity_close) == 0:
-        return 0.0, 0.0
+        return 0.0, 0.0, 0.0
 
     closes = np.array(equity_close, dtype=float)
-    lows = np.array(equity_low, dtype=float)
+    lows = np.minimum(np.array(equity_low, dtype=float), closes)
 
+    if equity_high is None:
+        highs = closes.copy()
+    else:
+        highs = np.maximum(np.array(equity_high, dtype=float), closes)
+
+    # 1 и 2: максимум по закрытиям.
     peaks_all = np.maximum.accumulate(
         np.concatenate(([initial_balance], closes))
     )
@@ -754,10 +885,18 @@ def calculate_drawdown(equity_close, equity_low,
     dd_close = (peak_now - closes) / peak_now * 100
     dd_low = (peak_before - lows) / peak_before * 100
 
+    # 3: максимум по High (включая текущую свечу) -> падение к Low.
+    peaks_high = np.maximum.accumulate(
+        np.concatenate(([initial_balance], highs))
+    )[1:]
+
+    dd_high_low = (peaks_high - lows) / peaks_high * 100
+
     max_dd_close = float(max(dd_close.max(), 0.0))
     max_dd_low = float(max(dd_low.max(), max_dd_close))
+    max_dd_high_low = float(max(dd_high_low.max(), max_dd_low))
 
-    return max_dd_close, max_dd_low
+    return max_dd_close, max_dd_low, max_dd_high_low
 
 
 def max_losing_streak(results):
@@ -775,7 +914,8 @@ def max_losing_streak(results):
 
 
 def calculate_metrics(trades, final_cash, equity_close, equity_low,
-                      filtered_signals, initial_balance=INITIAL_BALANCE):
+                      equity_high, filtered_signals,
+                      initial_balance=INITIAL_BALANCE):
 
     results = [trade["net_result"] for trade in trades]
 
@@ -826,8 +966,8 @@ def calculate_metrics(trades, final_cash, equity_close, equity_low,
 
     net_profit = final_cash - initial_balance
 
-    dd_close, dd_low = calculate_drawdown(
-        equity_close, equity_low, initial_balance
+    dd_close, dd_low, dd_high_low = calculate_drawdown(
+        equity_close, equity_low, initial_balance, equity_high
     )
 
     return {
@@ -857,6 +997,7 @@ def calculate_metrics(trades, final_cash, equity_close, equity_low,
         "gap_targets": sum(1 for t in trades if t["reason"] == "TARGET_GAP"),
         "max_drawdown_closed": dd_close,
         "max_drawdown_intrabar_estimate": dd_low,
+        "max_drawdown_intrabar_high_low_estimate": dd_high_low,
         "filtered": filtered_signals,
     }
 
@@ -1004,6 +1145,17 @@ def verify_run(result, label):
 
     if len(equity) and (equity["equity"].min() < -1e-9):
         problems.append("отрицательный equity")
+
+    if len(equity):
+        low_values = equity["equity_low"].to_numpy()
+        close_values = equity["equity"].to_numpy()
+        high_values = equity["equity_high"].to_numpy()
+
+        if (
+            (low_values > close_values + 1e-9).any()
+            or (close_values > high_values + 1e-9).any()
+        ):
+            problems.append("нарушен порядок equity: Low <= Close <= High")
 
     if problems:
         unique = sorted(set(problems))
@@ -1273,13 +1425,27 @@ def test_engine_rules():
     )
 
     # P. Максимальная просадка: ручной пример.
-    dd_close, dd_low = calculate_drawdown(
+    dd_close, dd_low, dd_hl = calculate_drawdown(
         [55, 44, 60], [54, 40, 58], initial_balance=50
     )
     ok &= check(
-        "P. Макс. просадка: 20% по закрытиям, ~27,27% оценка внутри свечи",
-        near(dd_close, 20.0) and near(dd_low, (55 - 40) / 55 * 100),
-        f"{dd_close:.4f} / {dd_low:.4f}",
+        "P. Макс. просадка: 20% по закрытиям, ~27,27% оценка по Low",
+        near(dd_close, 20.0) and near(dd_low, (55 - 40) / 55 * 100)
+        and dd_hl >= dd_low - 1e-9,
+        f"{dd_close:.4f} / {dd_low:.4f} / {dd_hl:.4f}",
+    )
+
+    # P2. Тот же пример с High: пик по High, затем падение к Low.
+    dd_close, dd_low, dd_hl = calculate_drawdown(
+        [55, 44, 60], [54, 40, 58], initial_balance=50,
+        equity_high=[56, 50, 61],
+    )
+    ok &= check(
+        "P2. Оценка H→L: пик по High 56, падение к Low 40 = ~28,57%",
+        near(dd_close, 20.0)
+        and near(dd_low, (55 - 40) / 55 * 100)
+        and near(dd_hl, (56 - 40) / 56 * 100),
+        f"{dd_close:.4f} / {dd_low:.4f} / {dd_hl:.4f}",
     )
 
     # R. Equity открытой позиции учитывает расходы на закрытие.
@@ -1310,6 +1476,223 @@ def test_engine_rules():
         near(row["equity_low"], 0.5 * 99.0, 1e-5)
         and row["equity"] > row["equity_low"],
         f"low {row['equity_low']:.4f}, close {row['equity']:.4f}",
+    )
+
+    # T1. High создаёт новый максимум equity, затем цена падает к Low.
+    #     Открытая позиция (0,5 ед.), стоп 98,5, цель 103 не задеты.
+    #     equity по High = 0,5*102 = 51, по Low = 0,5*99 = 49,5.
+    result = run_unit([
+        prev,
+        (100, 100, 100, 100, 1.0),
+        (100, 102, 99, 99.5, 1.0),
+        (99.5, 100, 99.2, 99.8, 1.0),
+    ])
+    m = result["metrics"]
+    row = result["equity"].iloc[1]
+    ok &= check(
+        "T1a. equity по High свечи = 51, по Low = 49,5",
+        near(row["equity_high"], 51.0, 1e-5)
+        and near(row["equity_low"], 49.5, 1e-5),
+        f"high {row['equity_high']:.4f}, low {row['equity_low']:.4f}",
+    )
+    ok &= check(
+        "T1b. DD по закрытиям 0,5%; DD~Low 1,0%; DD~H→L "
+        f"(51 -> 49,5) = {(51 - 49.5) / 51 * 100:.4f}%",
+        near(m["max_drawdown_closed"], 0.5, 1e-5)
+        and near(m["max_drawdown_intrabar_estimate"], 1.0, 1e-5)
+        and near(
+            m["max_drawdown_intrabar_high_low_estimate"],
+            (51 - 49.5) / 51 * 100, 1e-5,
+        ),
+        f"{m['max_drawdown_closed']:.4f} / "
+        f"{m['max_drawdown_intrabar_estimate']:.4f} / "
+        f"{m['max_drawdown_intrabar_high_low_estimate']:.4f}",
+    )
+    ok &= check(
+        "T1c. Порядок оценок: закр. <= Low <= H→L; бухгалтерия сходится",
+        m["max_drawdown_closed"]
+        <= m["max_drawdown_intrabar_estimate"] + 1e-9
+        <= m["max_drawdown_intrabar_high_low_estimate"] + 2e-9
+        and accounting_ok(result),
+    )
+
+    # T2. Свеча закрытия по стопу: до стопа цена могла дойти до High.
+    #     Пик 0,5*102 = 51, итог после стопа 49,25.
+    result = run_unit([
+        prev,
+        (100, 100, 100, 100, 1.0),
+        (100, 102, 98, 99, 1.0),
+    ])
+    m = result["metrics"]
+    row = result["equity"].iloc[1]
+    ok &= check(
+        "T2. Закрытие по стопу: DD~H→L считается от пика по High "
+        f"(51 -> 49,25) = {(51 - 49.25) / 51 * 100:.4f}%",
+        result["trades"][0]["reason"] == "STOP"
+        and near(row["equity_high"], 51.0, 1e-5)
+        and near(m["max_drawdown_closed"], 1.5, 1e-5)
+        and near(
+            m["max_drawdown_intrabar_high_low_estimate"],
+            (51 - 49.25) / 51 * 100, 1e-5,
+        ),
+        f"{m['max_drawdown_intrabar_high_low_estimate']:.4f}",
+    )
+
+    return ok
+
+
+def test_ohlc_validation():
+    print("\nПроверка корректности OHLC:")
+
+    ok = True
+
+    def frame(rows):
+        data = pd.DataFrame(
+            rows, columns=["open", "high", "low", "close"]
+        )
+        data["timestamp"] = pd.date_range(
+            "2024-01-01", periods=len(data), freq="D", tz="UTC"
+        )
+        return data
+
+    good = [
+        (100, 105, 95, 102),
+        (102, 106, 99, 101),
+        (101, 101, 101, 101),
+    ]
+
+    try:
+        validate_ohlc(frame(good))
+        passed = True
+    except ValueError:
+        passed = False
+
+    ok &= check("Корректные свечи проходят проверку", passed)
+
+    bad_cases = [
+        ("Open = 0", 1, (0, 105, 95, 102), "Open", "строго больше 0"),
+        ("Close < 0", 2, (100, 105, 95, -1), "Close", "строго больше 0"),
+        ("High < Close", 1, (100, 101, 95, 102), "High", "меньше Close"),
+        ("High < Open", 2, (103, 102, 95, 100), "High", "меньше Open"),
+        ("Low > Open", 1, (100, 105, 101, 102), "Low", "больше Open"),
+        ("Low > Close", 2, (100, 105, 103, 102), "Low", "больше Close"),
+        ("High < Low", 1, (100, 90, 95, 92), "High", "меньше Low"),
+        ("NaN", 1, (100, float("nan"), 95, 102), "High", "не число"),
+    ]
+
+    for name, position, bad_row, word, reason in bad_cases:
+        rows = list(good)
+        rows[position] = bad_row
+
+        try:
+            validate_ohlc(frame(rows))
+            message = ""
+        except ValueError as error:
+            message = str(error)
+
+        ok &= check(
+            f"Ошибка найдена: {name} (свеча №{position})",
+            f"№{position}" in message
+            and word in message
+            and reason in message,
+            message.replace("\n", " | ")[:140] or "ошибки нет",
+        )
+
+    # Ошибка должна останавливать add_indicators (до расчёта индикаторов).
+    rows = [(100 + i, 101 + i, 99 + i, 100.5 + i) for i in range(80)]
+    rows[40] = (140, 139, 138, 141)
+
+    try:
+        add_indicators(frame(rows))
+        stopped = False
+    except ValueError as error:
+        stopped = "№40" in str(error)
+
+    ok &= check(
+        "add_indicators останавливается на некорректных данных",
+        stopped,
+    )
+
+    return ok
+
+
+def test_adx_boundary():
+    print("\nГраница ADX (минимум свечей):")
+
+    ok = True
+
+    rng = np.random.default_rng(3)
+    n_total = 60
+    close = 100 + np.cumsum(rng.normal(0, 1, n_total))
+    high = close + rng.uniform(0.2, 1.0, n_total)
+    low = close - rng.uniform(0.2, 1.0, n_total)
+
+    def part(n):
+        return (
+            pd.Series(high[:n]),
+            pd.Series(low[:n]),
+            pd.Series(close[:n]),
+        )
+
+    def matches_reference(n):
+        h, l, c = part(n)
+        frame = calculate_adx(h, l, c)
+        ref = reference_adx(h.tolist(), l.tolist(), c.tolist())
+
+        return all(
+            arrays_match(frame[name].to_numpy(), values)
+            for name, values in zip(
+                ["PLUS_DI", "MINUS_DI", "DX", "ADX"], ref
+            )
+        )
+
+    # 28 свечей: ADX уже есть и только на индексе 27.
+    h, l, c = part(28)
+    frame = calculate_adx(h, l, c)
+    valid = frame["ADX"].dropna()
+    ok &= check(
+        "28 свечей: первый (и единственный) ADX на индексе 27",
+        len(valid) == 1 and int(valid.index[0]) == 27,
+        f"значений ADX: {len(valid)}",
+    )
+    ok &= check(
+        "28 свечей: DI, DX и ADX совпадают с независимой реализацией",
+        matches_reference(28),
+    )
+
+    # 27 свечей: ADX ещё нет, но DX уже считается с индекса 14.
+    h, l, c = part(27)
+    frame = calculate_adx(h, l, c)
+    ok &= check(
+        "27 свечей: ADX отсутствует полностью",
+        frame["ADX"].isna().all(),
+        f"значений ADX: {int(frame['ADX'].notna().sum())}",
+    )
+    ok &= check(
+        "27 свечей: DX считается с индекса 14 (раньше — пусто)",
+        int(frame["DX"].first_valid_index()) == 14
+        and frame["DX"].iloc[14:].notna().all(),
+    )
+    ok &= check(
+        "27 свечей: значения совпадают с независимой реализацией",
+        matches_reference(27),
+    )
+
+    # 29 свечей: два значения ADX (индексы 27 и 28).
+    h, l, c = part(29)
+    frame = calculate_adx(h, l, c)
+    valid = frame["ADX"].dropna()
+    ok &= check(
+        "29 свечей: ADX на индексах 27 и 28",
+        list(valid.index) == [27, 28] and matches_reference(29),
+    )
+
+    # Совсем короткие ряды не должны падать с ошибкой.
+    h, l, c = part(14)
+    frame = calculate_adx(h, l, c)
+    ok &= check(
+        "14 свечей: ошибки нет, все значения пусты",
+        frame.isna().all().all(),
     )
 
     return ok
@@ -1344,6 +1727,9 @@ def reference_adx(high, low, close, period=ADX_PERIOD):
     dx = [nan] * n
     adx = [nan] * n
 
+    if n < period + 1:
+        return plus_di, minus_di, dx, adx
+
     avg_tr = sum(tr[1:period + 1]) / period
     avg_p = sum(pdm[1:period + 1]) / period
     avg_m = sum(mdm[1:period + 1]) / period
@@ -1360,7 +1746,8 @@ def reference_adx(high, low, close, period=ADX_PERIOD):
         minus_di[i] = m
         dx[i] = 100 * abs(p - m) / (p + m) if (p + m) else 0.0
 
-    adx[2 * period - 1] = sum(dx[period:2 * period]) / period
+    if n >= 2 * period:
+        adx[2 * period - 1] = sum(dx[period:2 * period]) / period
 
     for i in range(2 * period, n):
         adx[i] = (adx[i - 1] * (period - 1) + dx[i]) / period
@@ -1580,7 +1967,9 @@ def run_self_tests(df):
 
     ok = True
     ok &= test_engine_rules()
+    ok &= test_ohlc_validation()
     ok &= test_adx(df)
+    ok &= test_adx_boundary()
     ok &= test_no_lookahead(df)
 
     print("\nИтог автотестов:", "ВСЕ ПРОЙДЕНЫ" if ok else "ЕСТЬ ОШИБКИ")
@@ -1629,10 +2018,10 @@ def print_scenario(scenario_name, costs, entries):
     print("\nИтог (непрерывный тест, баланс не сбрасывался):")
     print(
         f"{'Стратегия':9}| {'Баланс':>8} | {'Чист.приб.':>10} | "
-        f"{'Доходн.':>8} | {'DD закр.':>8} | {'DD~внутр':>8} | "
-        f"{'Сделок':>6} | {'Отсеяно':>7}"
+        f"{'Доходн.':>8} | {'DD закр.':>8} | {'DD~Low':>8} | "
+        f"{'DD~H→L':>8} | {'Сделок':>6} | {'Отсеяно':>7}"
     )
-    print("-" * 80)
+    print("-" * 92)
 
     for name, metrics, _ in entries:
         print(
@@ -1642,6 +2031,7 @@ def print_scenario(scenario_name, costs, entries):
             f"{metrics['return_percent']:+7.1f}% | "
             f"{metrics['max_drawdown_closed']:7.1f}% | "
             f"~{metrics['max_drawdown_intrabar_estimate']:6.1f}% | "
+            f"~{metrics['max_drawdown_intrabar_high_low_estimate']:6.1f}% | "
             f"{metrics['trades']:6d} | "
             f"{metrics['filtered']:7d}"
         )
@@ -1694,19 +2084,19 @@ def save_outputs(results_rows, trade_rows, equity_columns):
     os.makedirs(OUTPUT_DIR, exist_ok=True)
 
     pd.DataFrame(results_rows).to_csv(
-        os.path.join(OUTPUT_DIR, "backtest_14_3_results.csv"),
+        os.path.join(OUTPUT_DIR, "backtest_14_3_1_results.csv"),
         index=False,
     )
 
     pd.DataFrame(trade_rows).to_csv(
-        os.path.join(OUTPUT_DIR, "backtest_14_3_trades.csv"),
+        os.path.join(OUTPUT_DIR, "backtest_14_3_1_trades.csv"),
         index=False,
     )
 
     equity_frame = pd.DataFrame(equity_columns)
     equity_frame.index.name = "timestamp"
     equity_frame.to_csv(
-        os.path.join(OUTPUT_DIR, "backtest_14_3_equity.csv")
+        os.path.join(OUTPUT_DIR, "backtest_14_3_1_equity.csv")
     )
 
 
@@ -1803,13 +2193,16 @@ def main():
     print("\n" + "=" * 75)
     print("Бухгалтерские проверки пройдены для всех прогонов.")
     print("Файлы сохранены в папке:", OUTPUT_DIR)
-    print("  backtest_14_3_results.csv — сводка")
-    print("  backtest_14_3_trades.csv  — все сделки")
-    print("  backtest_14_3_equity.csv  — equity на каждой свече")
+    print("  backtest_14_3_1_results.csv — сводка")
+    print("  backtest_14_3_1_trades.csv  — все сделки")
+    print("  backtest_14_3_1_equity.csv  — equity на каждой свече")
     print("\nDD закр.  — просадка equity по закрытиям свечей (с учётом")
     print("            открытой позиции и расходов на её закрытие).")
-    print("DD~внутр  — ОЦЕНКА по Low свечи. OHLC не показывает порядок")
-    print("            движения цены внутри свечи, значение приблизительное.")
+    print("DD~Low    — ОЦЕНКА: от максимума по закрытиям до equity по Low.")
+    print("DD~H→L    — ОЦЕНКА (осторожная): допускает, что внутри свечи цена")
+    print("            сначала дошла до High, потом упала к Low. OHLC не")
+    print("            показывает порядок движения цены, поэтому «~» значения")
+    print("            приблизительные и НЕ являются точной просадкой.")
     print("Худш.R    — худшая сделка в долях планового риска (гэп даёт < -1).")
     print("Мало сделок = низкая статистическая надёжность выводов.")
     print(f"\nBACKTEST {VERSION} ЗАВЕРШЁН")
